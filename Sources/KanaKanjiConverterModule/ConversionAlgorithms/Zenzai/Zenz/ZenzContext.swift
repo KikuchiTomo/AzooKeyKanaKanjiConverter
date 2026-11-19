@@ -402,10 +402,13 @@ final class ZenzContext {
         llama_get_memory(self.context)
     }
 
+    /// 評価のバッチに入るトークンの数
+    private static let batchCapacity = 512
+
     private init(sharedModel: SharedZenzModel, context: OpaquePointer) {
         self.sharedModel = sharedModel
         self.context = context
-        self.batch = llama_batch_init(512, 0, 1)
+        self.batch = llama_batch_init(Int32(Self.batchCapacity), 0, 1)
     }
 
     deinit {
@@ -564,6 +567,12 @@ final class ZenzContext {
         if n_kv_req > n_ctx {
             debug("error: n_kv_req > n_ctx, the required KV cache size is not big enough")
         }
+        // バッチに入りきらない長さ(とても長い読みと候補)は評価できない。確かめずに足すとバッチの外に書き込む。
+        // llama_decode が失敗したときと同じく，評価できなかったものとして返す
+        guard tokens.count - prefixCacheCount <= Self.batchCapacity else {
+            debug("error: the tokens do not fit in the batch")
+            return nil
+        }
         for i in tokens.indices.dropFirst(prefixCacheCount) {
             llama_batch_add(&self.batch, tokens[i], Int32(i), [seqId], logits: logits_start_index <= i)
         }
@@ -613,6 +622,11 @@ final class ZenzContext {
         let decodedPromptTokens = head.count - common
         failure.decodedPromptTokens = decodedPromptTokens
         if common < head.count {
+            // バッチに入りきらない長さのプロンプトは置けない(getLogits と同じ)
+            guard head.count - common <= Self.batchCapacity else {
+                debug("error: the prompt of the candidate tree does not fit in the batch")
+                return failure
+            }
             llama_memory_seq_rm(self.memory, evalSeqId, llama_pos(common), -1)
             self.prevInputBySeq[evalSeqId] = Array(head.prefix(common))
             self.batch.n_tokens = 0
