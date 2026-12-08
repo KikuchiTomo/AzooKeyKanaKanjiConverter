@@ -8,6 +8,9 @@ import Darwin
 #if os(Windows) && (Zenzai || ZenzaiCPU)
 import WinSDK
 #endif
+#if os(Linux) && (Zenzai || ZenzaiCPU)
+import Glibc
+#endif
 
 import Algorithms
 import Foundation
@@ -42,6 +45,15 @@ enum ZenzBackend {
             ggml_backend_load_all()
         }
         #endif
+        #if os(Linux) && (Zenzai || ZenzaiCPU)
+        // Linux の llama.cpp も CPU の命令ごとの libggml-cpu-*.so を実行時に選んで読む(GGML_BACKEND_DL)。
+        // 実行ファイルの場所ではなく libllama.so と同じ場所から読む(テストでは libllama.so が LD_LIBRARY_PATH の先にある)
+        if let directory = ZenzBackend.llamaLibraryDirectory() {
+            ggml_backend_load_all_from_path(directory)
+        } else {
+            ggml_backend_load_all()
+        }
+        #endif
         #if canImport(Darwin) && (Zenzai || ZenzaiCPU)
         // b9637 の Metal は，プロセスの終わりに残った residency set があると GGML_ASSERT で止まる(ggml_metal_rsets_free)。
         // モデルはプロセスの終わりまで持つので，residency set を使わない。利用者が環境変数で決めていればそれに従う
@@ -67,6 +79,22 @@ enum ZenzBackend {
         }
         let path = String(decoding: buffer[..<length], as: UTF16.self)
         guard let separator = path.lastIndex(where: { $0 == "\\" || $0 == "/" }) else {
+            return nil
+        }
+        return String(path[..<separator])
+    }
+    #endif
+
+    #if os(Linux) && (Zenzai || ZenzaiCPU)
+    /// 読み込んだ libllama.so のあるフォルダ。llama.cpp の関数の番地から，その関数を持つライブラリの場所を引く
+    private static func llamaLibraryDirectory() -> String? {
+        let function: @convention(c) () -> Void = llama_backend_init
+        var info = Dl_info()
+        guard dladdr(unsafeBitCast(function, to: UnsafeRawPointer.self), &info) != 0, let name = info.dli_fname else {
+            return nil
+        }
+        let path = String(cString: name)
+        guard let separator = path.lastIndex(of: "/") else {
             return nil
         }
         return String(path[..<separator])
