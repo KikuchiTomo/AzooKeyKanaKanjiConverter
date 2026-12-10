@@ -1063,7 +1063,7 @@ public final class KanaKanjiConverter {
         // 予測変換用のベスト候補
         var bestCandidateDataForPrediction: CandidateData?
         // 文章全体を変換した場合の候補上位5件を作る（不要なときはlazyで中間配列を避ける）
-        let wholeSentenceUniqueCandidates: [Candidate]
+        var wholeSentenceUniqueCandidates: [Candidate]
         if options.requireJapanesePrediction.isEnabled {
             let clauseResultCandidates = clauseResult.map { self.converter.processClauseCandidate($0) }
             let candidatePairs = zip(clauseResult, clauseResultCandidates)
@@ -1074,6 +1074,15 @@ public final class KanaKanjiConverter {
             wholeSentenceUniqueCandidates = self.getUniqueCandidate(clauseResultCandidates)
         } else {
             wholeSentenceUniqueCandidates = self.getUniqueCandidate(clauseResult.lazy.map { self.converter.processClauseCandidate($0) })
+        }
+        // 外の言語モデルで文全体の候補を並べ直す(Zenzai を使わないときだけ)
+        if let rescorer = options.candidateRescorer, !options.zenzaiMode.enabled, wholeSentenceUniqueCandidates.count > 1 {
+            var top = wholeSentenceUniqueCandidates.min(count: max(options.candidateRescoreCount, 1), sortedBy: {$0.value > $1.value})
+            let bonus = rescorer(top.map(\.text))
+            if bonus.count == top.count {
+                for index in top.indices { top[index].value += PValue(bonus[index]) }
+                wholeSentenceUniqueCandidates = top
+            }
         }
         // ユーザショートカット（全文一致のみ）候補を抽出
         let userShortcutsCandidates: [Candidate] = {

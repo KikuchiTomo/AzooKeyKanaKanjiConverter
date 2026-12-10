@@ -9,6 +9,11 @@
 public import Foundation
 
 public struct ConvertRequestOptions: Sendable {
+    /// 文全体の候補の文字列に，外の言語モデルの点数(対数．高いほどよい)を付ける．nil なら使わない．
+    /// Zenzai を使わない変換で，辞書のコストの上位 candidateRescoreCount 件にこの点数を足して並べ直す
+    public var candidateRescorer: (@Sendable ([String]) -> [Float])?
+    public var candidateRescoreCount: Int = 64
+
     public enum PredictionMode: Sendable, Equatable {
         case autoMix
         case manualMix
