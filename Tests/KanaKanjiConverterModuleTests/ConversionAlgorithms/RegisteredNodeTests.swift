@@ -26,6 +26,11 @@ final class RegisteredNodeTests: XCTestCase {
         XCTAssertEqual(bos.totalValue, 0)
         XCTAssertEqual(bos.data.rcid, CIDData.一般名詞.cid)
         XCTAssertEqual(bos.data.mid, 100)
+        // 確定した部分の表記が，続きの経路の履歴になる．続きの語を足すと，確定した部分の終わりの字が前に残る
+        XCTAssertEqual(String(String.UnicodeScalarView(bos.history.suffix(4))), "我輩は猫")
+        let next = RegisteredNode(data: DicdataElement(word: "である", ruby: "デアル", cid: CIDData.一般名詞.cid, mid: 1, value: -1), registered: bos, totalValue: -1, range: .zero)
+        XCTAssertEqual(String(String.UnicodeScalarView(next.history.suffix(6))), "輩は猫である")
+        XCTAssertEqual(next.getCandidateData().clauses.map { $0.clause.text }.joined(), "である")
     }
 
     func testGetCandidateData() throws {

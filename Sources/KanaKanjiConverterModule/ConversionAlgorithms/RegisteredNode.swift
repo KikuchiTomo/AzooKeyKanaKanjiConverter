@@ -102,7 +102,7 @@ indirect enum RegisteredNode {
         }
     }
 
-    init(data: DicdataElement, registered: RegisteredNode?, totalValue: PValue, range: Lattice.LatticeRange) {
+    init(data: DicdataElement, registered: RegisteredNode?, totalValue: PValue, range: Lattice.LatticeRange, history: ConvertRequestOptions.PathHistory? = nil) {
         let candidateUTF8Count = (registered.map { Int($0.candidateUTF8Count) } ?? 0) + data.word.utf8.count
         self = .node(
             payload: RegisteredNodePayload(data: data, range: range),
@@ -111,7 +111,7 @@ indirect enum RegisteredNode {
             candidateUTF8Count: UInt16(clamping: candidateUTF8Count),
             constraintMatchedUTF8Count: 0,
             surfaceHash: Self.surfaceHash(registered?.surfaceHash ?? Self.emptySurfaceHash, appending: data.word),
-            history: (registered?.history ?? .init()).appending(data.word)
+            history: history ?? (registered?.history ?? .init()).appending(data.word)
         )
     }
 
@@ -147,7 +147,9 @@ indirect enum RegisteredNode {
             data: DicdataElement(word: "", ruby: "", lcid: CIDData.BOS.cid, rcid: candidate.data.last?.rcid ?? CIDData.BOS.cid, mid: candidate.lastMid, value: 0),
             registered: nil,
             totalValue: 0,
-            range: .zero
+            range: .zero,
+            // 確定した部分の表記を，続きの経路の履歴にする(pathScorer に，確定した文字に続く並びとして渡る)
+            history: ConvertRequestOptions.PathHistory().appending(candidate.text)
         )
     }
 }
