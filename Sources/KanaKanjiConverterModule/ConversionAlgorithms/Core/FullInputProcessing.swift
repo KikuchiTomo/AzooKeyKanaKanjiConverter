@@ -41,6 +41,7 @@ extension Kana2Kanji {
         let inputCount: Int = inputData.input.count
         let surfaceCount = inputData.convertTarget.count
         let indexMap = LatticeDualIndexMap(inputData)
+        let reading: [Character] = pathScorer?.wordScore == nil ? [] : Array(inputData.convertTarget)
         let latticeIndices = indexMap.indices(inputCount: inputCount, surfaceCount: surfaceCount)
         let lattice: Lattice
         if let preprocessedLattice {
@@ -90,7 +91,7 @@ extension Kana2Kanji {
                     // valuesを更新する
                     node.values = node.prevs.map {$0.totalValue + wValue}
                 }
-                node.addPathScores(pathScorer)
+                node.addPathScores(pathScorer, reading: reading, indexMap: indexMap)
                 // 後続ノードのindex（正規化する）
                 let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                 // 文字数がcountと等しい場合登録する

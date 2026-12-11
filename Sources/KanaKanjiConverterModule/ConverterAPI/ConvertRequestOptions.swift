@@ -24,8 +24,16 @@ public struct ConvertRequestOptions: Sendable {
         /// 経路(histories)のそれぞれに語(word)を足したときの点(対数．高いほどよい)を，同じ順に返す．文末では word に nil を渡す
         public var score: @Sendable (_ histories: [PathHistory], _ word: String?) -> [Float]
 
-        public init(score: @escaping @Sendable (_ histories: [PathHistory], _ word: String?) -> [Float]) {
+        /// 読み(reading．変換する文字列の全体)の range の位置にある語(word)の点(対数．高いほどよい)．経路には依らない．nil なら足さない．
+        /// 前の変換のラティスを使い回すとき，変わらなかった部分のノードの点は計算し直さない(後ろの読みが変わっても前の点のまま)
+        public var wordScore: (@Sendable (_ word: String, _ reading: [Character], _ range: Range<Int>, _ lcid: Int) -> Float)?
+
+        public init(
+            score: @escaping @Sendable (_ histories: [PathHistory], _ word: String?) -> [Float],
+            wordScore: (@Sendable (_ word: String, _ reading: [Character], _ range: Range<Int>, _ lcid: Int) -> Float)? = nil
+        ) {
             self.score = score
+            self.wordScore = wordScore
         }
     }
 
