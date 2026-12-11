@@ -20,13 +20,22 @@ indirect enum RegisteredNode {
         totalValue: PValue,
         candidateUTF8Count: UInt16,
         constraintMatchedUTF8Count: UInt16,
-        surfaceHash: UInt64
+        surfaceHash: UInt64,
+        history: ConvertRequestOptions.PathHistory
     )
+
+    /// 始点からこのノードまでの表記の，終わりの文字
+    var history: ConvertRequestOptions.PathHistory {
+        switch self {
+        case .node(_, _, _, _, _, _, let history):
+            return history
+        }
+    }
 
     /// 始点からこのノードまでの表記のハッシュ。語の区切りが違っても，同じ表記なら同じ値になる
     var surfaceHash: UInt64 {
         switch self {
-        case .node(_, _, _, _, _, let surfaceHash):
+        case .node(_, _, _, _, _, let surfaceHash, _):
             return surfaceHash
         }
     }
@@ -47,7 +56,7 @@ indirect enum RegisteredNode {
     var data: DicdataElement {
         _read {
             switch self {
-            case .node(let payload, _, _, _, _, _):
+            case .node(let payload, _, _, _, _, _, _):
                 yield payload.data
             }
         }
@@ -57,7 +66,7 @@ indirect enum RegisteredNode {
     var prev: RegisteredNode? {
         _read {
             switch self {
-            case .node(_, let prev, _, _, _, _):
+            case .node(_, let prev, _, _, _, _, _):
                 yield prev
             }
         }
@@ -66,21 +75,21 @@ indirect enum RegisteredNode {
     /// 始点からこのノードまでのコスト
     var totalValue: PValue {
         switch self {
-        case .node(_, _, let totalValue, _, _, _):
+        case .node(_, _, let totalValue, _, _, _, _):
             return totalValue
         }
     }
 
     var candidateUTF8Count: UInt16 {
         switch self {
-        case .node(_, _, _, let candidateUTF8Count, _, _):
+        case .node(_, _, _, let candidateUTF8Count, _, _, _):
             return candidateUTF8Count
         }
     }
 
     var constraintMatchedUTF8Count: UInt16 {
         switch self {
-        case .node(_, _, _, _, let constraintMatchedUTF8Count, _):
+        case .node(_, _, _, _, let constraintMatchedUTF8Count, _, _):
             return constraintMatchedUTF8Count
         }
     }
@@ -88,7 +97,7 @@ indirect enum RegisteredNode {
     /// `composingText`の`input`で対応する範囲
     var range: Lattice.LatticeRange {
         switch self {
-        case .node(let payload, _, _, _, _, _):
+        case .node(let payload, _, _, _, _, _, _):
             return payload.range
         }
     }
@@ -101,7 +110,8 @@ indirect enum RegisteredNode {
             totalValue: totalValue,
             candidateUTF8Count: UInt16(clamping: candidateUTF8Count),
             constraintMatchedUTF8Count: 0,
-            surfaceHash: Self.surfaceHash(registered?.surfaceHash ?? Self.emptySurfaceHash, appending: data.word)
+            surfaceHash: Self.surfaceHash(registered?.surfaceHash ?? Self.emptySurfaceHash, appending: data.word),
+            history: (registered?.history ?? .init()).appending(data.word)
         )
     }
 
@@ -119,7 +129,8 @@ indirect enum RegisteredNode {
             totalValue: totalValue,
             candidateUTF8Count: UInt16(clamping: candidateUTF8Count),
             constraintMatchedUTF8Count: UInt16(clamping: constraintState?.matched ?? 0),
-            surfaceHash: Self.surfaceHash(registered?.surfaceHash ?? Self.emptySurfaceHash, appending: payload.data.word)
+            surfaceHash: Self.surfaceHash(registered?.surfaceHash ?? Self.emptySurfaceHash, appending: payload.data.word),
+            history: (registered?.history ?? .init()).appending(payload.data.word)
         )
     }
 

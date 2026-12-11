@@ -105,8 +105,10 @@ extension Kana2Kanji {
     }
 
     func updateResultNode(with node: LatticeNode, resultNode: LatticeNode, pathScorer: ConvertRequestOptions.PathScorer? = nil) {
+        let ends = node.endPathScores(pathScorer)
         for index in node.prevs.indices {
-            let newnode: RegisteredNode = node.getRegisteredNode(index, value: node.values[index] + node.endPathScore(index, pathScorer))
+            let end = ends.map { index < $0.count ? PValue($0[index]) : 0 } ?? 0
+            let newnode: RegisteredNode = node.getRegisteredNode(index, value: node.values[index] + end)
             resultNode.prevs.append(newnode)
         }
     }

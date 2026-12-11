@@ -21,15 +21,69 @@ public struct ConvertRequestOptions: Sendable {
     public var pathScorer: PathScorer?
 
     public struct PathScorer: Sendable {
-        /// score に渡す，経路の終わりの文字の数の上限
-        public var historyCount: Int
-        /// 経路の終わりの文字(history)のあとに語(word)を足したときの点(対数．高いほどよい)．
-        /// isWhole は history が文頭からの全部のとき true．文末では word に nil を渡す
-        public var score: @Sendable (_ history: [Unicode.Scalar], _ isWhole: Bool, _ word: String?) -> Float
+        /// 経路(histories)のそれぞれに語(word)を足したときの点(対数．高いほどよい)を，同じ順に返す．文末では word に nil を渡す
+        public var score: @Sendable (_ histories: [PathHistory], _ word: String?) -> [Float]
 
-        public init(historyCount: Int, score: @escaping @Sendable (_ history: [Unicode.Scalar], _ isWhole: Bool, _ word: String?) -> Float) {
-            self.historyCount = historyCount
+        public init(score: @escaping @Sendable (_ histories: [PathHistory], _ word: String?) -> [Float]) {
             self.score = score
+        }
+    }
+
+    /// 経路の表記の終わりの文字(capacity 字まで)を，2 つの整数に詰めたもの．文字ごとに 21 ビット(値 + 1．0 は空き)
+    public struct PathHistory: Hashable, Sendable {
+        public static let capacity = 6
+        private static let slotBits: UInt64 = 21
+        private static let slotMask: UInt64 = (1 << 21) - 1
+        private static let wordMask: UInt64 = (1 << 63) - 1
+        /// 古い方の 3 字と，新しい方の 3 字
+        public private(set) var older: UInt64 = 0
+        public private(set) var newer: UInt64 = 0
+
+        public init() {}
+
+        public mutating func append(_ scalar: Unicode.Scalar) {
+            older = ((older << Self.slotBits) | (newer >> (Self.slotBits * 2))) & Self.wordMask
+            newer = ((newer << Self.slotBits) | UInt64(scalar.value + 1)) & Self.wordMask
+        }
+
+        public func appending(_ word: String) -> PathHistory {
+            var result = self
+            for scalar in word.unicodeScalars {
+                result.append(scalar)
+            }
+            return result
+        }
+
+        /// 新しい方から index 番目(0 が最後の文字)．空きなら nil
+        public func scalar(fromEnd index: Int) -> Unicode.Scalar? {
+            guard index >= 0, index < Self.capacity else {
+                return nil
+            }
+            let half = Self.capacity / 2
+            let value = index < half ? (newer >> (Self.slotBits * UInt64(index))) & Self.slotMask : (older >> (Self.slotBits * UInt64(index - half))) & Self.slotMask
+            return value == 0 ? nil : Unicode.Scalar(UInt32(value - 1))
+        }
+
+        /// 入っている文字の数．capacity より少なければ，経路の表記の全部が入っている
+        public var count: Int {
+            var result = 0
+            while result < Self.capacity, scalar(fromEnd: result) != nil {
+                result += 1
+            }
+            return result
+        }
+
+        /// 終わりの limit 字まで(古い順)
+        public func suffix(_ limit: Int) -> [Unicode.Scalar] {
+            var result: [Unicode.Scalar] = []
+            var index = min(limit, Self.capacity) - 1
+            while index >= 0 {
+                if let scalar = scalar(fromEnd: index) {
+                    result.append(scalar)
+                }
+                index -= 1
+            }
+            return result
         }
     }
 
