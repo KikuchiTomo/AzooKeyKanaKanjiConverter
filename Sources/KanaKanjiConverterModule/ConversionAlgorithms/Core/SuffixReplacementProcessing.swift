@@ -32,6 +32,7 @@ extension Kana2Kanji {
         previousResult: (inputData: ComposingText, lattice: Lattice),
         needTypoCorrection: Bool,
         mergesSameSurface: Bool = false,
+        pathScorer: ConvertRequestOptions.PathScorer? = nil,
         dicdataStoreState: DicdataStoreState
     ) -> (result: LatticeNode, lattice: Lattice) {
         // (0)
@@ -123,9 +124,10 @@ extension Kana2Kanji {
                     // valuesを更新する
                     node.values = node.prevs.map {$0.totalValue + wValue}
                 }
+                node.addPathScores(pathScorer)
                 let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                 if nextIndex.surfaceIndex == surfaceCount {
-                    self.updateResultNode(with: node, resultNode: result)
+                    self.updateResultNode(with: node, resultNode: result, pathScorer: pathScorer)
                 } else {
                     self.updateNextNodes(with: node, nextNodes: terminalNodes[index: nextIndex], nBest: N_best, mergesSameSurface: mergesSameSurface)
                 }

@@ -33,6 +33,7 @@ extension Kana2Kanji {
         needTypoCorrection: Bool,
         preprocessedLattice: Lattice? = nil,
         mergesSameSurface: Bool = false,
+        pathScorer: ConvertRequestOptions.PathScorer? = nil,
         dicdataStoreState: DicdataStoreState
     ) -> (result: LatticeNode, lattice: Lattice) {
         debug("新規に計算を行います。inputされた文字列は\(inputData.input.count)文字分の\(inputData.convertTarget)")
@@ -89,11 +90,12 @@ extension Kana2Kanji {
                     // valuesを更新する
                     node.values = node.prevs.map {$0.totalValue + wValue}
                 }
+                node.addPathScores(pathScorer)
                 // 後続ノードのindex（正規化する）
                 let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                 // 文字数がcountと等しい場合登録する
                 if nextIndex.surfaceIndex == surfaceCount {
-                    self.updateResultNode(with: node, resultNode: result)
+                    self.updateResultNode(with: node, resultNode: result, pathScorer: pathScorer)
                 } else {
                     self.updateNextNodes(with: node, nextNodes: lattice[index: nextIndex], nBest: N_best, mergesSameSurface: mergesSameSurface)
                 }
@@ -102,9 +104,9 @@ extension Kana2Kanji {
         return (result: result, lattice: lattice)
     }
 
-    func updateResultNode(with node: LatticeNode, resultNode: LatticeNode) {
+    func updateResultNode(with node: LatticeNode, resultNode: LatticeNode, pathScorer: ConvertRequestOptions.PathScorer? = nil) {
         for index in node.prevs.indices {
-            let newnode: RegisteredNode = node.getRegisteredNode(index, value: node.values[index])
+            let newnode: RegisteredNode = node.getRegisteredNode(index, value: node.values[index] + node.endPathScore(index, pathScorer))
             resultNode.prevs.append(newnode)
         }
     }

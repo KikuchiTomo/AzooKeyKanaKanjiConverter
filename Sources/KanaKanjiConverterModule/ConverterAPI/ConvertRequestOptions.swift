@@ -16,6 +16,22 @@ public struct ConvertRequestOptions: Sendable {
     /// ラティスの N-best で，同じ表記になる経路(語の区切りや品詞だけが違う経路)を点の高い 1 本にまとめる．
     /// N_best を増やさずに，文全体の候補の種類が増える．Zenzai を使わない変換にだけ効く
     public var mergesSameSurfacePaths: Bool = false
+    /// ラティスの探索の中で，経路の表記(文字の並び)に外の言語モデルの点を足す．nil なら使わない．Zenzai を使わない変換にだけ効く．
+    /// 同じセッションの中では同じ設定で呼ぶこと(前の変換のラティスを使い回すので，途中で変えると点が混ざる)
+    public var pathScorer: PathScorer?
+
+    public struct PathScorer: Sendable {
+        /// score に渡す，経路の終わりの文字の数の上限
+        public var historyCount: Int
+        /// 経路の終わりの文字(history)のあとに語(word)を足したときの点(対数．高いほどよい)．
+        /// isWhole は history が文頭からの全部のとき true．文末では word に nil を渡す
+        public var score: @Sendable (_ history: [Unicode.Scalar], _ isWhole: Bool, _ word: String?) -> Float
+
+        public init(historyCount: Int, score: @escaping @Sendable (_ history: [Unicode.Scalar], _ isWhole: Bool, _ word: String?) -> Float) {
+            self.historyCount = historyCount
+            self.score = score
+        }
+    }
 
     public enum PredictionMode: Sendable, Equatable {
         case autoMix

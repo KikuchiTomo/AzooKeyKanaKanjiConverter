@@ -24,7 +24,7 @@ extension Kana2Kanji {
     ///
     /// (2)次に、返却用ノードを計算する。
 
-    func kana2lattice_no_change(N_best _: Int, previousResult: (inputData: ComposingText, lattice: Lattice)) -> (result: LatticeNode, lattice: Lattice) {
+    func kana2lattice_no_change(N_best _: Int, previousResult: (inputData: ComposingText, lattice: Lattice), pathScorer: ConvertRequestOptions.PathScorer? = nil) -> (result: LatticeNode, lattice: Lattice) {
         debug("キャッシュから復元、元の文字は：", previousResult.inputData.convertTarget)
         let inputCount = previousResult.inputData.input.count
         let surfaceCount = previousResult.inputData.convertTarget.count
@@ -39,7 +39,7 @@ extension Kana2Kanji {
                 if self.dicdataStore.shouldBeRemoved(data: node.data) {
                     continue
                 }
-                self.updateResultNode(with: node, resultNode: result)
+                self.updateResultNode(with: node, resultNode: result, pathScorer: pathScorer)
             }
         }
 

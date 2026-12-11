@@ -16,7 +16,7 @@ extension Kana2Kanji {
     /// (1)まず、計算済みnodeの確定分以降を取り出し、registeredにcompletedDataの値を反映したBOSにする。
     ///
     /// (2)次に、再度計算して良い候補を得る。
-    func kana2lattice_afterComplete(_ inputData: ComposingText, completedData: Candidate, N_best: Int, previousResult: (inputData: ComposingText, lattice: Lattice), needTypoCorrection _: Bool, mergesSameSurface: Bool = false) -> (result: LatticeNode, lattice: Lattice) {
+    func kana2lattice_afterComplete(_ inputData: ComposingText, completedData: Candidate, N_best: Int, previousResult: (inputData: ComposingText, lattice: Lattice), needTypoCorrection _: Bool, mergesSameSurface: Bool = false, pathScorer: ConvertRequestOptions.PathScorer? = nil) -> (result: LatticeNode, lattice: Lattice) {
         debug("確定直後の変換、前は：", previousResult.inputData, "後は：", inputData)
         let inputCount = inputData.input.count
         let surfaceCount = inputData.convertTarget.count
@@ -60,10 +60,11 @@ extension Kana2Kanji {
                     // valuesを更新する
                     node.values = node.prevs.map {$0.totalValue + wValue}
                 }
+                node.addPathScores(pathScorer)
                 // 変換した文字数
                 let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                 if nextIndex.inputIndex == inputCount || nextIndex.surfaceIndex == surfaceCount {
-                    self.updateResultNode(with: node, resultNode: result)
+                    self.updateResultNode(with: node, resultNode: result, pathScorer: pathScorer)
                 } else {
                     self.updateNextNodes(with: node, nextNodes: lattice[index: nextIndex], nBest: N_best, mergesSameSurface: mergesSameSurface)
                 }

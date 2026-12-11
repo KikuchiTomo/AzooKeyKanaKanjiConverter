@@ -1320,7 +1320,7 @@ public final class KanaKanjiConverter {
     ///   - N_best: 計算途中で保存する候補数。実際に得られる候補数とは異なる。
     /// - Returns:
     ///   結果のラティスノードと、計算済みノードの全体
-    private func convertToLattice(_ inputData: ComposingText, N_best: Int, zenzaiMode: ConvertRequestOptions.ZenzaiMode, needTypoCorrection: Bool, mergesSameSurface: Bool = false) -> (result: LatticeNode, lattice: Lattice)? {
+    private func convertToLattice(_ inputData: ComposingText, N_best: Int, zenzaiMode: ConvertRequestOptions.ZenzaiMode, needTypoCorrection: Bool, mergesSameSurface: Bool = false, pathScorer: ConvertRequestOptions.PathScorer? = nil) -> (result: LatticeNode, lattice: Lattice)? {
         if inputData.convertTarget.isEmpty {
             return nil
         }
@@ -1352,6 +1352,7 @@ public final class KanaKanjiConverter {
                 N_best: N_best,
                 needTypoCorrection: needTypoCorrection,
                 mergesSameSurface: mergesSameSurface,
+                pathScorer: pathScorer,
                 dicdataStoreState: self.dicdataStoreState
             )
             self.updateCurrentSessionState {
@@ -1364,7 +1365,7 @@ public final class KanaKanjiConverter {
 
         // 完全一致の場合
         if previousInputData == inputData {
-            let result = converter.kana2lattice_no_change(N_best: N_best, previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice))
+            let result = converter.kana2lattice_no_change(N_best: N_best, previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice), pathScorer: pathScorer)
             self.updateCurrentSessionState {
                 $0.previousInputData = inputData
             }
@@ -1374,7 +1375,7 @@ public final class KanaKanjiConverter {
         // 文節確定の後の場合
         if let completedData = self.currentSessionState.completedData, previousInputData.inputHasSuffix(inputOf: inputData) {
             debug("\(#function): 文節確定用の関数を呼びます、確定された文節は\(completedData)")
-            let result = converter.kana2lattice_afterComplete(inputData, completedData: completedData, N_best: N_best, previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice), needTypoCorrection: needTypoCorrection, mergesSameSurface: mergesSameSurface)
+            let result = converter.kana2lattice_afterComplete(inputData, completedData: completedData, N_best: N_best, previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice), needTypoCorrection: needTypoCorrection, mergesSameSurface: mergesSameSurface, pathScorer: pathScorer)
             self.updateCurrentSessionState {
                 $0.previousInputData = inputData
                 $0.completedData = nil
@@ -1395,6 +1396,7 @@ public final class KanaKanjiConverter {
             previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice),
             needTypoCorrection: needTypoCorrection,
             mergesSameSurface: mergesSameSurface,
+            pathScorer: pathScorer,
             dicdataStoreState: self.dicdataStoreState
         )
         self.updateCurrentSessionState {
@@ -1436,7 +1438,7 @@ public final class KanaKanjiConverter {
         self.dicdataStoreState.updateIfRequired(options: options)
         let needTypoCorrection = self.isClassicTypoCorrectionEnabled(options)
 
-        guard let result = self.convertToLattice(inputData, N_best: options.N_best, zenzaiMode: options.zenzaiMode, needTypoCorrection: needTypoCorrection, mergesSameSurface: options.mergesSameSurfacePaths) else {
+        guard let result = self.convertToLattice(inputData, N_best: options.N_best, zenzaiMode: options.zenzaiMode, needTypoCorrection: needTypoCorrection, mergesSameSurface: options.mergesSameSurfacePaths, pathScorer: options.zenzaiMode.enabled ? nil : options.pathScorer) else {
             return ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
         }
         return self.processResult(inputData: inputData, result: result, options: options)
