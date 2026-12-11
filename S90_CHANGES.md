@@ -16,5 +16,6 @@
 | 6b7423c | Zenzai の評価で，バッチ(512 トークン)に入りきらない長さのトークン列を足す前に確かめ，評価できなかったものとして返す．確かめないと，250 字を超える読みを打ち続けたときにバッチの外に書き込んで止まる | 長い読みを確定せずに打ち続けたとき |
 | 275ff03 | Linux でも，CPU の命令ごとの libggml-cpu-*.so を libllama.so と同じ場所から実行時に選んで読む(GGML_BACKEND_DL)．読まないと「no backends are loaded」でモデルを読めない | Linux 版で Zenzai を使う |
 | c6a9ba4 | 文全体の候補の文字列に外の言語モデルの点数(対数)を付ける口(`ConvertRequestOptions.candidateRescorer`)．Zenzai を使わない変換で，辞書のコストの上位 `candidateRescoreCount` 件にこの点数を足して並べ直す | 古典的な変換で同音の語を前後の文字のつながりから選ぶ(Hajime IME の文字 n-gram の言語モデル) |
+| 0bd95be | Linux で，Zenzai と jinen の推論のスレッドの数を，プロセスに割り当てられた CPU(`/proc/self/status` の `Cpus_allowed_list`)と cgroup v2 の CPU 時間の上限(`/sys/fs/cgroup/cpu.max`)の小さいほうに合わせる．Foundation の `activeProcessorCount` はどちらも見ないので，コンテナや taskset で絞った環境では使える CPU より多いスレッドで推論し，待ち合わせの空回りで桁違いに遅くなる．絞っていない環境とほかの OS では変わらない | コンテナや CPU を絞った環境で Zenzai を使う(評価・CI) |
 | 711d061 | ラティスの N-best で，同じ表記になる経路(語の区切りや品詞だけが違う経路)を点の高い 1 本にまとめる指定(`ConvertRequestOptions.mergesSameSurfacePaths`)．経路ごとに表記のハッシュを持ち，次のノードに登録するときに同じハッシュの経路と比べる．N_best を増やさずに文全体の候補の種類が増える | 古典的な変換で，文全体の候補に正しい文が入る割合を上げる |
 | (このコミット) | ラティスの探索の中で，経路の表記に外の言語モデルの点を足す口(`ConvertRequestOptions.pathScorer`)．経路の終わりの文字と足す語を渡し，返った点を経路の値に足す．文末でも 1 回呼ぶ．Zenzai を使わない変換にだけ効く | AI モデルを使わない変換で，文字の並びの表を探索の中で使う(既定はオフ) |

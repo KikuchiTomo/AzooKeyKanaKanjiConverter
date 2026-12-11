@@ -475,7 +475,7 @@ final class ZenzContext {
     /// OSへ応答性の余地を残しつつ、llama.cppの小規模モデルで過剰並列にならない
     /// よう8スレッドを上限とする。
     static var inferenceThreadCount: Int {
-        let activeProcessorCount = max(1, ProcessInfo.processInfo.activeProcessorCount)
+        let activeProcessorCount = self.usableProcessorCount
         #if canImport(Darwin)
         let performanceCoreCount = self.sysctlInt32("hw.perflevel0.physicalcpu")
         #else
@@ -507,6 +507,68 @@ final class ZenzContext {
             0
         }
         return max(1, min(8, activeProcessorCount - reservedProcessorCount))
+    }
+
+    /// このプロセスが実際に使えるCPUの数。
+    ///
+    /// LinuxのFoundationの `activeProcessorCount` はマシンで動いているCPUの数を返し、
+    /// CPUの割り当て(cpuset・taskset)やcgroupのCPU時間の上限(コンテナの `--cpus`)を見ない。
+    /// 使えるCPUより多いスレッドで推論すると、llama.cppのスレッドどうしの待ち合わせが
+    /// 順番待ちのあいだ空回りし、推論が桁違いに遅くなる。割り当てと上限の小さいほうに合わせる。
+    static var usableProcessorCount: Int {
+        let activeProcessorCount = max(1, ProcessInfo.processInfo.activeProcessorCount)
+        #if os(Linux)
+        return self.limitedProcessorCount(
+            activeProcessorCount: activeProcessorCount,
+            affinityProcessorCount: (try? String(contentsOfFile: "/proc/self/status", encoding: .utf8))
+                .flatMap(self.allowedProcessorCount(procStatus:)),
+            cgroupCPUMax: try? String(contentsOfFile: "/sys/fs/cgroup/cpu.max", encoding: .utf8)
+        )
+        #else
+        return activeProcessorCount
+        #endif
+    }
+
+    /// CPUの割り当ての数と、cgroup v2の `cpu.max`(「上限 周期」。上限なしは「max」)から、使えるCPUの数を決める。
+    /// 上限は切り上げる(1.5 CPUなら2)。読めない値は無いものとして扱う。
+    static func limitedProcessorCount(
+        activeProcessorCount: Int,
+        affinityProcessorCount: Int?,
+        cgroupCPUMax: String?
+    ) -> Int {
+        var count = max(1, activeProcessorCount)
+        if let affinityProcessorCount, affinityProcessorCount > 0 {
+            count = min(count, affinityProcessorCount)
+        }
+        if let fields = cgroupCPUMax?.split(whereSeparator: { $0 == " " || $0 == "\n" }),
+           fields.count == 2,
+           let quota = Double(fields[0]),
+           let period = Double(fields[1]),
+           quota > 0,
+           period > 0 {
+            count = min(count, max(1, Int((quota / period).rounded(.up))))
+        }
+        return count
+    }
+
+    /// `/proc/self/status` の `Cpus_allowed_list`(「0-3,8」の形)から、このプロセスに割り当てられたCPUの数を数える。
+    /// 行が無いか読めなければ nil。
+    static func allowedProcessorCount(procStatus: String) -> Int? {
+        guard let line = procStatus.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix("Cpus_allowed_list:") }) else {
+            return nil
+        }
+        var count = 0
+        for range in line.dropFirst("Cpus_allowed_list:".count).split(separator: ",") {
+            let bounds = range.split(separator: "-").map { Int($0.trimmingCharacters(in: .whitespaces)) }
+            if bounds.count == 1, let only = bounds[0], only >= 0 {
+                count += 1
+            } else if bounds.count == 2, let first = bounds[0], let last = bounds[1], first >= 0, last >= first {
+                count += last - first + 1
+            } else {
+                return nil
+            }
+        }
+        return count > 0 ? count : nil
     }
 
     #if canImport(Darwin)
