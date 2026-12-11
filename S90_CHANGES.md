@@ -16,3 +16,4 @@
 | 6b7423c | Zenzai の評価で，バッチ(512 トークン)に入りきらない長さのトークン列を足す前に確かめ，評価できなかったものとして返す．確かめないと，250 字を超える読みを打ち続けたときにバッチの外に書き込んで止まる | 長い読みを確定せずに打ち続けたとき |
 | 275ff03 | Linux でも，CPU の命令ごとの libggml-cpu-*.so を libllama.so と同じ場所から実行時に選んで読む(GGML_BACKEND_DL)．読まないと「no backends are loaded」でモデルを読めない | Linux 版で Zenzai を使う |
 | c6a9ba4 | 文全体の候補の文字列に外の言語モデルの点数(対数)を付ける口(`ConvertRequestOptions.candidateRescorer`)．Zenzai を使わない変換で，辞書のコストの上位 `candidateRescoreCount` 件にこの点数を足して並べ直す | 古典的な変換で同音の語を前後の文字のつながりから選ぶ(Hajime IME の文字 n-gram の言語モデル) |
+| 711d061 | ラティスの N-best で，同じ表記になる経路(語の区切りや品詞だけが違う経路)を点の高い 1 本にまとめる指定(`ConvertRequestOptions.mergesSameSurfacePaths`)．経路ごとに表記のハッシュを持ち，次のノードに登録するときに同じハッシュの経路と比べる．N_best を増やさずに文全体の候補の種類が増える | 古典的な変換で，文全体の候補に正しい文が入る割合を上げる |
