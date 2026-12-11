@@ -57,7 +57,7 @@ package struct llama_batch {
     package var logits: UnsafeMutablePointer<Float>
     package var n_tokens: Int
 }
-package func llama_batch_init(_: Int, _: Int, _: Int) -> llama_batch { unimplemented() }
+package func llama_batch_init(_: Int32, _: Int32, _: Int32) -> llama_batch { unimplemented() }
 package func llama_batch_free(_: llama_batch) {}
 
 package func llama_n_ctx(_: llama_context) -> Int { unimplemented() }
