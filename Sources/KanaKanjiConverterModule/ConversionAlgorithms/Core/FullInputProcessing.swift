@@ -32,6 +32,7 @@ extension Kana2Kanji {
         N_best: Int,
         needTypoCorrection: Bool,
         preprocessedLattice: Lattice? = nil,
+        mergesSameSurface: Bool = false,
         dicdataStoreState: DicdataStoreState
     ) -> (result: LatticeNode, lattice: Lattice) {
         debug("新規に計算を行います。inputされた文字列は\(inputData.input.count)文字分の\(inputData.convertTarget)")
@@ -94,7 +95,7 @@ extension Kana2Kanji {
                 if nextIndex.surfaceIndex == surfaceCount {
                     self.updateResultNode(with: node, resultNode: result)
                 } else {
-                    self.updateNextNodes(with: node, nextNodes: lattice[index: nextIndex], nBest: N_best)
+                    self.updateNextNodes(with: node, nextNodes: lattice[index: nextIndex], nBest: N_best, mergesSameSurface: mergesSameSurface)
                 }
             }
         }
@@ -108,8 +109,11 @@ extension Kana2Kanji {
         }
     }
     /// N-Best計算を高速に実行しつつ、遷移先ノードを更新する
-    func updateNextNodes(with node: LatticeNode, nextNodes: some Sequence<LatticeNode>, nBest: Int) {
+    /// - Parameter mergesSameSurface: 同じ表記になる経路(語の区切りや品詞だけが違う経路)は，点の高い 1 本だけを残す。
+    ///   残りの枠に違う表記の経路が入るので，N-best を増やさずに文全体の候補の種類が増える
+    func updateNextNodes(with node: LatticeNode, nextNodes: some Sequence<LatticeNode>, nBest: Int, mergesSameSurface: Bool = false) {
         let ccLatter = self.dicdataStore.getCCLatter(node.data.rcid)
+        let surfaceHashes: [UInt64] = mergesSameSurface ? node.prevs.map { RegisteredNode.surfaceHash($0.surfaceHash, appending: node.data.word) } : []
         for nextnode in nextNodes {
             if self.dicdataStore.shouldBeRemoved(data: nextnode.data) {
                 continue
@@ -123,6 +127,18 @@ extension Kana2Kanji {
                 let lastindex: Int = (nextnode.prevs.lastIndex(where: {$0.totalValue >= newValue}) ?? -1) + 1
                 if lastindex == nBest {
                     continue
+                }
+                if mergesSameSurface {
+                    let surfaceHash = surfaceHashes[index]
+                    if let same = nextnode.prevs.firstIndex(where: {$0.surfaceHash == surfaceHash}) {
+                        // 同じ表記の経路がすでにある。点の高い方だけを残す
+                        if same < lastindex {
+                            continue
+                        }
+                        nextnode.prevs.remove(at: same)
+                        nextnode.prevs.insert(node.getRegisteredNode(index, value: newValue), at: lastindex)
+                        continue
+                    }
                 }
                 let newnode: RegisteredNode = node.getRegisteredNode(index, value: newValue)
                 // カウントがオーバーしている場合は除去する

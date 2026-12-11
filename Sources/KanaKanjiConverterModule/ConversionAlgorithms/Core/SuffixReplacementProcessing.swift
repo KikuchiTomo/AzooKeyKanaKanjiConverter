@@ -31,6 +31,7 @@ extension Kana2Kanji {
         counts: (deletedInput: Int, addedInput: Int, deletedSurface: Int, addedSurface: Int),
         previousResult: (inputData: ComposingText, lattice: Lattice),
         needTypoCorrection: Bool,
+        mergesSameSurface: Bool = false,
         dicdataStoreState: DicdataStoreState
     ) -> (result: LatticeNode, lattice: Lattice) {
         // (0)
@@ -92,7 +93,7 @@ extension Kana2Kanji {
                     // 変換した文字数
                     let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                     if nextIndex.surfaceIndex != surfaceCount {
-                        self.updateNextNodes(with: node, nextNodes: addedNodes[index: nextIndex], nBest: N_best)
+                        self.updateNextNodes(with: node, nextNodes: addedNodes[index: nextIndex], nBest: N_best, mergesSameSurface: mergesSameSurface)
                     }
                 }
             }
@@ -126,7 +127,7 @@ extension Kana2Kanji {
                 if nextIndex.surfaceIndex == surfaceCount {
                     self.updateResultNode(with: node, resultNode: result)
                 } else {
-                    self.updateNextNodes(with: node, nextNodes: terminalNodes[index: nextIndex], nBest: N_best)
+                    self.updateNextNodes(with: node, nextNodes: terminalNodes[index: nextIndex], nBest: N_best, mergesSameSurface: mergesSameSurface)
                 }
             }
         }

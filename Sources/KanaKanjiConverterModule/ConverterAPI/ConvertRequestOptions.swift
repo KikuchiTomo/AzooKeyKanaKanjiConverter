@@ -13,6 +13,9 @@ public struct ConvertRequestOptions: Sendable {
     /// Zenzai を使わない変換で，辞書のコストの上位 candidateRescoreCount 件にこの点数を足して並べ直す
     public var candidateRescorer: (@Sendable ([String]) -> [Float])?
     public var candidateRescoreCount: Int = 64
+    /// ラティスの N-best で，同じ表記になる経路(語の区切りや品詞だけが違う経路)を点の高い 1 本にまとめる．
+    /// N_best を増やさずに，文全体の候補の種類が増える．Zenzai を使わない変換にだけ効く
+    public var mergesSameSurfacePaths: Bool = false
 
     public enum PredictionMode: Sendable, Equatable {
         case autoMix

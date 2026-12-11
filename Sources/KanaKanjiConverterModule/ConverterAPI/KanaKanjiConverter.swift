@@ -1320,7 +1320,7 @@ public final class KanaKanjiConverter {
     ///   - N_best: 計算途中で保存する候補数。実際に得られる候補数とは異なる。
     /// - Returns:
     ///   結果のラティスノードと、計算済みノードの全体
-    private func convertToLattice(_ inputData: ComposingText, N_best: Int, zenzaiMode: ConvertRequestOptions.ZenzaiMode, needTypoCorrection: Bool) -> (result: LatticeNode, lattice: Lattice)? {
+    private func convertToLattice(_ inputData: ComposingText, N_best: Int, zenzaiMode: ConvertRequestOptions.ZenzaiMode, needTypoCorrection: Bool, mergesSameSurface: Bool = false) -> (result: LatticeNode, lattice: Lattice)? {
         if inputData.convertTarget.isEmpty {
             return nil
         }
@@ -1351,6 +1351,7 @@ public final class KanaKanjiConverter {
                 inputData,
                 N_best: N_best,
                 needTypoCorrection: needTypoCorrection,
+                mergesSameSurface: mergesSameSurface,
                 dicdataStoreState: self.dicdataStoreState
             )
             self.updateCurrentSessionState {
@@ -1373,7 +1374,7 @@ public final class KanaKanjiConverter {
         // 文節確定の後の場合
         if let completedData = self.currentSessionState.completedData, previousInputData.inputHasSuffix(inputOf: inputData) {
             debug("\(#function): 文節確定用の関数を呼びます、確定された文節は\(completedData)")
-            let result = converter.kana2lattice_afterComplete(inputData, completedData: completedData, N_best: N_best, previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice), needTypoCorrection: needTypoCorrection)
+            let result = converter.kana2lattice_afterComplete(inputData, completedData: completedData, N_best: N_best, previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice), needTypoCorrection: needTypoCorrection, mergesSameSurface: mergesSameSurface)
             self.updateCurrentSessionState {
                 $0.previousInputData = inputData
                 $0.completedData = nil
@@ -1393,6 +1394,7 @@ public final class KanaKanjiConverter {
             counts: diff,
             previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice),
             needTypoCorrection: needTypoCorrection,
+            mergesSameSurface: mergesSameSurface,
             dicdataStoreState: self.dicdataStoreState
         )
         self.updateCurrentSessionState {
@@ -1434,7 +1436,7 @@ public final class KanaKanjiConverter {
         self.dicdataStoreState.updateIfRequired(options: options)
         let needTypoCorrection = self.isClassicTypoCorrectionEnabled(options)
 
-        guard let result = self.convertToLattice(inputData, N_best: options.N_best, zenzaiMode: options.zenzaiMode, needTypoCorrection: needTypoCorrection) else {
+        guard let result = self.convertToLattice(inputData, N_best: options.N_best, zenzaiMode: options.zenzaiMode, needTypoCorrection: needTypoCorrection, mergesSameSurface: options.mergesSameSurfacePaths) else {
             return ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
         }
         return self.processResult(inputData: inputData, result: result, options: options)
