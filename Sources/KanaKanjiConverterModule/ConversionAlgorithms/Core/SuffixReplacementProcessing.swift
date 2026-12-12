@@ -84,6 +84,7 @@ extension Kana2Kanji {
                 rawNodes: rawNodes
             )
             // (3)
+            var addedNodeGroups = NextNodeGroups(addedNodes, dicdataStore: self.dicdataStore)
             for nodeArray in lattice {
                 for node in nodeArray {
                     if node.prevs.isEmpty {
@@ -95,7 +96,7 @@ extension Kana2Kanji {
                     // 変換した文字数
                     let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                     if nextIndex.surfaceIndex != surfaceCount {
-                        self.updateNextNodes(with: node, nextNodes: addedNodes[index: nextIndex], nBest: N_best, mergesSameSurface: mergesSameSurface)
+                        self.updateNextNodes(with: node, nextNodes: addedNodeGroups.groups(at: nextIndex), nBest: N_best, mergesSameSurface: mergesSameSurface)
                     }
                 }
             }
@@ -106,6 +107,7 @@ extension Kana2Kanji {
         // (3)
         // terminalNodesの各要素を結果ノードに接続する
         let result = LatticeNode.EOSNode
+        var terminalNodeGroups = NextNodeGroups(terminalNodes, dicdataStore: self.dicdataStore)
 
         for (i, nodes) in terminalNodes.enumerated() {
             for node in nodes {
@@ -130,7 +132,7 @@ extension Kana2Kanji {
                 if nextIndex.surfaceIndex == surfaceCount {
                     self.updateResultNode(with: node, resultNode: result, pathScorer: pathScorer)
                 } else {
-                    self.updateNextNodes(with: node, nextNodes: terminalNodes[index: nextIndex], nBest: N_best, mergesSameSurface: mergesSameSurface)
+                    self.updateNextNodes(with: node, nextNodes: terminalNodeGroups.groups(at: nextIndex), nBest: N_best, mergesSameSurface: mergesSameSurface)
                 }
             }
         }

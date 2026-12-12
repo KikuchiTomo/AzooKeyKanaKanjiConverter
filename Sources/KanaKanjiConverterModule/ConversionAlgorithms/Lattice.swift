@@ -190,19 +190,19 @@ struct Lattice: Sequence {
         // 探索で変化した状態をすべて削除する
         self.inputIndexedNodes.forEach { nodes in
             nodes.forEach {
-                $0.prevs.removeAll()
+                $0.prevs = []
                 $0.values.removeAll()
                 if $0.range.startIndex.isZero {
-                    $0.prevs.append(.BOSNode())
+                    $0.prevs = [.BOSNode()]
                 }
             }
         }
         self.surfaceIndexedNodes.forEach { nodes in
             nodes.forEach {
-                $0.prevs.removeAll()
+                $0.prevs = []
                 $0.values.removeAll()
                 if $0.range.startIndex.isZero {
-                    $0.prevs.append(.BOSNode())
+                    $0.prevs = [.BOSNode()]
                 }
             }
         }

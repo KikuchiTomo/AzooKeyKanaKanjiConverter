@@ -43,6 +43,7 @@ extension Kana2Kanji {
         }
         // (2)
         let result = LatticeNode.EOSNode
+        var nextNodeGroups = NextNodeGroups(lattice, dicdataStore: self.dicdataStore)
 
         for (isHead, nodeArray) in lattice.indexedNodes(indices: latticeIndices) {
             for node in nodeArray {
@@ -67,7 +68,7 @@ extension Kana2Kanji {
                 if nextIndex.inputIndex == inputCount || nextIndex.surfaceIndex == surfaceCount {
                     self.updateResultNode(with: node, resultNode: result, pathScorer: pathScorer)
                 } else {
-                    self.updateNextNodes(with: node, nextNodes: lattice[index: nextIndex], nBest: N_best, mergesSameSurface: mergesSameSurface)
+                    self.updateNextNodes(with: node, nextNodes: nextNodeGroups.groups(at: nextIndex), nBest: N_best, mergesSameSurface: mergesSameSurface)
                 }
             }
         }
