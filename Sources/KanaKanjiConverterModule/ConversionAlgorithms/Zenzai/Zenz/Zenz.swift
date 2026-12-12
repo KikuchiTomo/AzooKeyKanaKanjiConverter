@@ -33,7 +33,7 @@ private final class SharedZenzCache: @unchecked Sendable {
 package final class Zenz {
     package var resourceURL: URL
     private var zenzContext: ZenzContext?
-    private let inferenceLock = NSLock()
+    private let turns = ZenzInferenceTurns()
 
     package static func shared(resourceURL: URL) throws -> Zenz {
         try SharedZenzCache.shared.zenz(resourceURL: resourceURL)
@@ -74,7 +74,7 @@ package final class Zenz {
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         memoizationCache: ZenzaiMemoizationCache
     ) -> CandidateEvaluationResult {
-        self.inferenceLock.withLock {
+        self.turns.withTurn {
             guard let zenzContext else {
                 return .error
             }
@@ -104,7 +104,7 @@ package final class Zenz {
         maximumTreeTokens: Int,
         maximumCandidates: Int
     ) -> (scores: [Float?], evaluatedTokens: Int, decodedPromptTokens: Int) {
-        self.inferenceLock.withLock {
+        self.turns.withTurn {
             guard let zenzContext else {
                 return (texts.map { _ in nil }, 0, 0)
             }
@@ -128,7 +128,7 @@ package final class Zenz {
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         possibleNexts: [String] = []
     ) -> String {
-        self.inferenceLock.withLock {
+        self.turns.withTurn {
             guard let zenzContext else {
                 return ""
             }
@@ -146,7 +146,7 @@ package final class Zenz {
     }
 
     package func pureGreedyDecoding(pureInput: String, maxCount: Int = .max) -> String {
-        self.inferenceLock.withLock {
+        self.turns.withTurn {
             guard let zenzContext else {
                 return ""
             }
@@ -165,7 +165,7 @@ package final class Zenz {
         cache: ZenzaiTypoGenerationCache,
         shouldStop: () -> Bool
     ) -> [Float?] {
-        self.inferenceLock.withLock {
+        self.turns.withYieldingTurn(shouldStop: shouldStop) { shouldStop in
             guard let zenzContext else {
                 return inputs.map { _ in nil }
             }
@@ -188,7 +188,7 @@ package final class Zenz {
         cache: ZenzaiTypoGenerationCache,
         shouldStop: () -> Bool
     ) -> [ZenzaiTypoCandidate] {
-        self.inferenceLock.withLock {
+        self.turns.withYieldingTurn(shouldStop: shouldStop) { shouldStop in
             guard let zenzContext else {
                 return []
             }
@@ -202,5 +202,70 @@ package final class Zenz {
                 shouldStop: shouldStop
             )
         }
+    }
+}
+
+/// 1 つの native context を使う順番。
+///
+/// 打ち間違いの訂正の探索は長い(1 回で数秒になることがある)ので，変換や候補の採点が待っていたら，探索の区切りで順番を譲る。
+/// 譲ったあとは，同じ探索を初めから呼び直す。探索は途中までの状態とモデルの出力を `ZenzaiTypoGenerationCache` に覚えているので，
+/// 求め終えた所は推論し直さず，結果も譲らなかったときと同じになる。
+final class ZenzInferenceTurns: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var isHeld = false
+    /// 順番を待っている，待たせたくない呼び出しの数
+    private var waitingCount = 0
+
+    /// 変換や採点の推論。譲れる推論が動いていれば，譲ってもらう
+    func withTurn<T>(_ body: () -> T) -> T {
+        self.condition.lock()
+        self.waitingCount += 1
+        while self.isHeld {
+            self.condition.wait()
+        }
+        self.waitingCount -= 1
+        self.isHeld = true
+        self.condition.unlock()
+        defer { self.release() }
+        return body()
+    }
+
+    /// 譲れる推論。body に渡す shouldStop が true を返したら，body は途中でやめて戻る。譲るためにやめたときは，順番を待って呼び直す
+    func withYieldingTurn<T>(shouldStop: () -> Bool, _ body: (_ shouldStop: () -> Bool) -> T) -> T {
+        while true {
+            self.condition.lock()
+            while self.isHeld || self.waitingCount > 0 {
+                self.condition.wait()
+            }
+            self.isHeld = true
+            self.condition.unlock()
+            var yields = false
+            let result = body {
+                if shouldStop() {
+                    return true
+                }
+                if self.hasWaiting {
+                    yields = true
+                }
+                return yields
+            }
+            self.release()
+            if !yields || shouldStop() {
+                return result
+            }
+        }
+    }
+
+    private var hasWaiting: Bool {
+        self.condition.lock()
+        defer { self.condition.unlock() }
+        return self.waitingCount > 0
+    }
+
+    private func release() {
+        self.condition.lock()
+        self.isHeld = false
+        self.condition.broadcast()
+        self.condition.unlock()
     }
 }
