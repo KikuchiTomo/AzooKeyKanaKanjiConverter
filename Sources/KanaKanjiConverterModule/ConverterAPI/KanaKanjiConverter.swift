@@ -1078,9 +1078,9 @@ public final class KanaKanjiConverter {
         // 外の言語モデルで文全体の候補を並べ直す(Zenzai を使わないときだけ)
         // 経路の点も再ランキングの点も足していない候補(1 語の入力の選び直しに使う)．経路の点を足した変換では nil
         let plainCandidates: [Candidate]? = options.pathScorer == nil ? wholeSentenceUniqueCandidates : nil
-        if let rescorer = options.candidateRescorer, !options.zenzaiMode.enabled, wholeSentenceUniqueCandidates.count > 1 {
+        if options.candidateRescorer != nil || options.candidateDetailRescorer != nil, !options.zenzaiMode.enabled, wholeSentenceUniqueCandidates.count > 1 {
             var top = wholeSentenceUniqueCandidates.min(count: max(options.candidateRescoreCount, 1), sortedBy: {$0.value > $1.value})
-            let bonus = rescorer(top.map(\.text))
+            let bonus = options.candidateDetailRescorer?(top, inputData.convertTarget) ?? options.candidateRescorer?(top.map(\.text)) ?? []
             if bonus.count == top.count {
                 for index in top.indices { top[index].value += PValue(bonus[index]) }
                 wholeSentenceUniqueCandidates = top
