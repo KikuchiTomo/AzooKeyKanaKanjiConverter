@@ -576,6 +576,9 @@ enum ZenzaiTypoCandidateGenerator {
         private let cache: ZenzaiTypoGenerationCache
         private let metrics: MetricsRecorder?
 
+        /// 1 回にまとめて求める分布の数の上限
+        var maximumBatchCount: Int { self.context.maximumBatchCount }
+
         init(
             context: Context,
             leftSideContext: String,
@@ -720,6 +723,53 @@ enum ZenzaiTypoCandidateGenerator {
             )
             self.cache.pendingFirstTokenIDsCache[pending] = tokenIDs
             return tokenIDs
+        }
+
+        /// states のうち、まだ分布を求めていないものをまとめて求めておく。求める値は、あとで1つずつ求めたときと同じ。
+        /// 使われない状態を求めても、結果は変わらず時間だけがかかる
+        mutating func prepareDistributions(of states: some Sequence<ZenzaiTypoLMState>) {
+            let maximumBatchCount = self.context.maximumBatchCount
+            guard maximumBatchCount > 1 else {
+                return
+            }
+            var seen: Set<ObjectIdentifier> = []
+            let missing = states.filter { $0.distribution == nil && seen.insert(ObjectIdentifier($0)).inserted }
+            guard missing.count > 1 else {
+                return
+            }
+            for chunk in missing.chunks(ofCount: maximumBatchCount) {
+                let values = self.context.nextLogProbs(
+                    promptTokenIDs: self.cache.promptTokenIDs,
+                    emittedTokenIDBatch: chunk.map(\.emittedTokenIDs)
+                )
+                for (state, values) in zip(chunk, values) {
+                    guard let values else {
+                        continue
+                    }
+                    self.metrics?.value.lmEvaluationCount += 1
+                    state.distribution = ZenzaiTypoLMDistribution(nextLogProbs: values)
+                    self.cache.didCacheDistribution()
+                }
+            }
+        }
+
+        /// emittedLMState のあとに text を出力し、続けて pending の打ちかけを採点するときに分布が要る状態
+        mutating func statesNeedingDistribution(
+            emittedLMState: ZenzaiTypoLMState,
+            appendText: String,
+            pending: String,
+            table: InputTable
+        ) -> [ZenzaiTypoLMState] {
+            var states: [ZenzaiTypoLMState] = []
+            var state = emittedLMState
+            for tokenID in self.encodeRaw(appendText) {
+                states.append(state)
+                state = self.childState(parent: state, tokenID: tokenID)
+            }
+            if !pending.isEmpty, !self.pendingFirstTokenIDs(pending: pending, table: table).isEmpty {
+                states.append(state)
+            }
+            return states.filter { $0.distribution == nil }
         }
 
         private func childState(parent: ZenzaiTypoLMState, tokenID: Int) -> ZenzaiTypoLMState {
@@ -1055,6 +1105,13 @@ enum ZenzaiTypoCandidateGenerator {
     ) -> [Float?] {
         let mode = Self.resolveGenerationConfig(inputStyle: inputStyle)
         var scorer = LMScorer(context: context, leftSideContext: leftSideContext, inputStyle: inputStyle, cache: cache, metrics: nil)
+        Self.prepareDistributions(
+            ofPlainInputs: inputs.map { Self.observedElements(composingText: $0, source: mode.observedSource, keyTopology: mode.keyTopology) },
+            root: cache.lmRootState,
+            table: mode.table,
+            scorer: &scorer,
+            shouldStop: shouldStop
+        )
         return inputs.map { composingText in
             // 取り消されたら残りは採点しない
             guard !shouldStop() else { return nil }
@@ -1072,6 +1129,37 @@ enum ZenzaiTypoCandidateGenerator {
                 generatorState: .init(pending: "", prevInputPiece: nil, proxyLogp: 0)
             )
             return Self.completeHypothesis(hypothesis: initial, observedElements: observedElements, table: mode.table, scorer: &scorer)?.lmScore
+        }
+    }
+
+    /// 入力をそのまま読んで採点するときに要る分布を，入力どうしでまとめて求めておく．取り消されたら途中でやめる
+    private static func prepareDistributions<Context: ZenzCompatibleInputLanguageModelContext>(
+        ofPlainInputs inputs: [[ObservedElement]],
+        root: ZenzaiTypoLMState,
+        table: InputTable,
+        scorer: inout LMScorer<Context>,
+        shouldStop: () -> Bool
+    ) {
+        let maximumBatchCount = scorer.maximumBatchCount
+        guard maximumBatchCount > 1 else {
+            return
+        }
+        var states: [ZenzaiTypoLMState] = []
+        for observedElements in inputs where !observedElements.isEmpty {
+            var pending = ""
+            var emitted = ""
+            for element in observedElements {
+                let consumed = scorer.consumeWithEmission(pending: pending, newCharacter: element.character, table: table)
+                emitted += consumed.emitted
+                pending = consumed.pending
+            }
+            states.append(contentsOf: scorer.statesNeedingDistribution(emittedLMState: root, appendText: emitted, pending: pending, table: table))
+        }
+        for chunk in states.uniqued(on: { ObjectIdentifier($0) }).chunks(ofCount: maximumBatchCount) {
+            guard !shouldStop() else {
+                return
+            }
+            scorer.prepareDistributions(of: chunk)
         }
     }
 
@@ -1359,6 +1447,9 @@ enum ZenzaiTypoCandidateGenerator {
         var allConsumed = true
         var viableHypothesisCount = 0
 
+        // 仮説を広げるときは，ほとんどの仮説でその続きの分布が要る．先にまとめて求める
+        scorer.prepareDistributions(of: beam.lazy.filter { $0.j < observedElements.count && $0.generatorState?.proxyLogp.isFinite == true }.map(\.emittedLMState))
+
         for (parentIndex, hypothesis) in beam.enumerated() {
             if hypothesis.j >= observedElements.count {
                 viableHypothesisCount += 1
@@ -1386,12 +1477,23 @@ enum ZenzaiTypoCandidateGenerator {
 
         if !deferredRequests.isEmpty {
             deferredRequests.sort(by: { $0.upperBoundScore > $1.upperBoundScore })
+            var preparedCount = 0
             for (index, request) in deferredRequests.enumerated() {
                 if heap.unordered.count >= max(1, config.beamSize),
                    let cutoff = heap.min?.score,
                    request.upperBoundScore < cutoff {
                     metrics?.value.upperBoundPrunedHypothesisCount += deferredRequests.count - index
                     break
+                }
+                if index >= preparedCount {
+                    // この先で評価することになりそうな展開の分布を，まとめて求めておく．見込みが外れても，選ばれる仮説は変わらない
+                    preparedCount = Self.prepareDeferredRequests(
+                        deferredRequests[index...],
+                        beam: beam,
+                        cutoff: heap.unordered.count >= max(1, config.beamSize) ? heap.min?.score : nil,
+                        table: table,
+                        scorer: &scorer
+                    )
                 }
                 let parent = beam[request.parentIndex]
                 guard let baseState = parent.generatorState,
@@ -1417,6 +1519,44 @@ enum ZenzaiTypoCandidateGenerator {
         let expanded = heap.unordered.sorted(by: { $0.score > $1.score }).map(\.hypothesis)
         metrics?.value.beamPrunedHypothesisCount += max(0, viableHypothesisCount - expanded.count)
         return (expanded, allConsumed)
+    }
+
+    /// 未評価の展開(上限の点の高い順)を前から見て，評価に要る分布を 1 回分集めて求める．見た展開の次の添字を返す
+    private static func prepareDeferredRequests<Context: ZenzCompatibleInputLanguageModelContext>(
+        _ requests: ArraySlice<DeferredRequest>,
+        beam: [Hypothesis],
+        cutoff: Float?,
+        table: InputTable,
+        scorer: inout LMScorer<Context>
+    ) -> Int {
+        let maximumBatchCount = scorer.maximumBatchCount
+        guard maximumBatchCount > 1 else {
+            return requests.endIndex
+        }
+        var states: [ZenzaiTypoLMState] = []
+        var seen: Set<ObjectIdentifier> = []
+        var end = requests.startIndex
+        for request in requests {
+            if let cutoff, request.upperBoundScore < cutoff {
+                break
+            }
+            let needed = scorer.statesNeedingDistribution(
+                emittedLMState: beam[request.parentIndex].emittedLMState,
+                appendText: request.emitted,
+                pending: request.pending,
+                table: table
+            ).filter { !seen.contains(ObjectIdentifier($0)) }
+            if !states.isEmpty, states.count + needed.count > maximumBatchCount {
+                break
+            }
+            for state in needed {
+                seen.insert(ObjectIdentifier(state))
+                states.append(state)
+            }
+            end += 1
+        }
+        scorer.prepareDistributions(of: states)
+        return max(end, requests.startIndex + 1)
     }
 
     private static func evaluateAdvance<Context: ZenzCompatibleInputLanguageModelContext>(

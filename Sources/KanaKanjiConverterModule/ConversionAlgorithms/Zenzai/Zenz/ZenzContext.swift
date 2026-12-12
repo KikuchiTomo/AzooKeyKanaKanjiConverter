@@ -433,6 +433,14 @@ final class ZenzContext {
     /// 評価のバッチに入るトークンの数
     private static let batchCapacity = 512
 
+    /// 打ち間違いの訂正の探索が使う，枝ごとの系列の計画。系列 ID は検証木の候補と同じ範囲(2 から)を使い，最後の 1 つは捨てた列のセルを持っておく
+    private lazy var branchSequences = ZenzSequenceTree(sequenceCount: Self.candidateTreeMaximumCandidates - 1, cellCapacity: 0)
+    /// 1 回の推論でまとめて評価するトークンの数の上限。物理バッチ(n_ubatch)いっぱいの 64 個になると注意の計算の経路が変わり，値の最後の桁が変わる
+    private static let branchBatchCapacity = 63
+    /// 枝ごとの系列が使うセルの数の上限(評価と入力予測の系列のセルを含む)。KV のセルは 256 個ずつ広げて見るので，これを超えると 512 個を見る。
+    /// 512 個以上を見て 1 トークンだけを評価すると，セルをスレッドで分けて足す計算の経路になり，スレッドが 2 つ以上のとき値の最後の桁が変わる
+    private static let branchCellCapacity = 256
+
     private init(sharedModel: SharedZenzModel, context: OpaquePointer) {
         self.sharedModel = sharedModel
         self.context = context
@@ -610,11 +618,13 @@ final class ZenzContext {
             throw ZenzError.couldNotLoadContext
         }
         self.context = context
+        self.branchSequences.removeAll()
         self.prevInputBySeq = [:]
         self.prevPromptBySeq = [:]
     }
 
     private func getLogits(tokens: [llama_token], logits_start_index: Int = 0, seqId: llama_seq_id = 0) -> UnsafeMutablePointer<Float>? {
+        self.releaseBranchSequences()
         let currentPrevInput = self.prevInputBySeq[seqId] ?? []
         var effectivePrevInput = currentPrevInput
 
@@ -694,6 +704,7 @@ final class ZenzContext {
         guard let rootToken = promptTokens.last else {
             return failure
         }
+        self.releaseBranchSequences()
         let head = Array(promptTokens.dropLast())
         let nodeLimit = min(maximumNodes, Int(self.n_len) - head.count)
         let tree = ZenzCandidateTree(
@@ -780,6 +791,93 @@ final class ZenzContext {
             rows[node][Int(token)] - normalizers[node]
         }
         return (scores, tree.nodes.count, decodedPromptTokens)
+    }
+
+    /// paths(どれも promptTokens で始まる)の列ごとに，最後のトークンのあとのロジットを求め，transform に渡した結果を返す。推論に失敗した列は nil。
+    ///
+    /// 列ごとの KV を系列に分けて持ち続け，まだ評価していないトークンだけをまとめて評価する(ZenzSequenceTree)。
+    /// KV に入りきらないなど，この方法で評価できないときは，何もせず nil を返す
+    func branchingLogits<Result>(
+        promptTokens: [Int],
+        paths: [[Int]],
+        transform: (UnsafeMutablePointer<Float>) -> Result
+    ) -> [Result?]? {
+        let firstSequence = self.candidateTreeFirstSeqId
+        let discardedSequence = firstSequence + llama_seq_id(self.branchSequences.sequenceCount)
+        if self.branchSequences.isEmpty {
+            // 評価と入力予測の系列が使っているセルは残す
+            let occupied = [self.evalSeqId, self.inputPredictionSeqId].reduce(0) { $0 + Int(llama_memory_seq_pos_max(self.memory, $1)) + 1 }
+            self.branchSequences.cellCapacity = min(Int(llama_n_ctx(context)), Self.branchCellCapacity) - occupied
+        }
+        guard let plan = self.branchSequences.plan(paths: paths) else {
+            // 計画できなかったときは，途中で全部を忘れていることがある
+            if self.branchSequences.isEmpty {
+                self.removeBranchSequences()
+            }
+            return nil
+        }
+        if plan.resets {
+            self.removeBranchSequences()
+        }
+        for copy in plan.copies {
+            let destination = firstSequence + llama_seq_id(copy.destination)
+            // 捨てる列のセルを空けない(空いたセルを使うと，セルの並びが位置の順でなくなる)
+            llama_memory_seq_cp(self.memory, destination, discardedSequence, -1, -1)
+            llama_memory_seq_rm(self.memory, destination, -1, -1)
+            if let source = copy.source, copy.count > 0 {
+                llama_memory_seq_cp(self.memory, firstSequence + llama_seq_id(source), destination, 0, llama_pos(copy.count))
+            }
+        }
+        var results: [Result?] = Array(repeating: nil, count: paths.count)
+        var batch = self.candidateTreeBatch ?? llama_batch_init(512, 0, Int32(Self.candidateTreeMaximumCandidates))
+        self.candidateTreeBatch = batch
+        // プロンプトは続きと分けて評価する(続きを足す前に 1 回で評価したときと同じ値になるように)
+        let promptTokenCount = plan.tokens.prefix { $0.position < promptTokens.count }.count
+        var start = 0
+        while start < plan.tokens.count {
+            let end = start < promptTokenCount ? promptTokenCount : min(start + Self.branchBatchCapacity, plan.tokens.count)
+            batch.n_tokens = 0
+            for token in plan.tokens[start ..< end] {
+                llama_batch_add(
+                    &batch,
+                    llama_token(token.token),
+                    llama_pos(token.position),
+                    token.sequences.map { firstSequence + llama_seq_id($0) },
+                    logits: !token.outputs.isEmpty
+                )
+            }
+            guard llama_decode(context, batch) == 0 else {
+                debug("llama_decode() failed for the branches")
+                self.releaseBranchSequences()
+                return results
+            }
+            for (index, token) in plan.tokens[start ..< end].enumerated() where !token.outputs.isEmpty {
+                guard let logits = llama_get_logits_ith(context, Int32(index)) else {
+                    continue
+                }
+                let result = transform(logits)
+                for output in token.outputs {
+                    results[output] = result
+                }
+            }
+            start = end
+        }
+        return results
+    }
+
+    /// 打ち間違いの訂正の探索が使った系列を空にする。ほかの推論の前に呼び，KV の場所を空ける
+    private func releaseBranchSequences() {
+        guard !self.branchSequences.isEmpty else {
+            return
+        }
+        self.branchSequences.removeAll()
+        self.removeBranchSequences()
+    }
+
+    private func removeBranchSequences() {
+        for index in 0 ... self.branchSequences.sequenceCount {
+            llama_memory_seq_rm(self.memory, self.candidateTreeFirstSeqId + llama_seq_id(index), -1, -1)
+        }
     }
 
     /// 出力の終わりを表すトークン。zenz は語彙の「</s>」で出力を終える(GGUF の eos は別の番号を指していることがある)。

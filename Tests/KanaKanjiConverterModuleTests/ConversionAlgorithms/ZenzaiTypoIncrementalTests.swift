@@ -59,6 +59,72 @@ final class ZenzaiTypoIncrementalTests: XCTestCase {
         }
     }
 
+    /// DeterministicCharacterContext と同じ値を，まとめて求められる文脈として返す
+    private struct BatchingCharacterContext: ZenzCompatibleInputLanguageModelContext {
+        final class Counter {
+            var batches = 0
+            var largest = 0
+        }
+
+        let base = DeterministicCharacterContext()
+        let counter = Counter()
+
+        var vocabSize: Int { self.base.vocabSize }
+        var maximumBatchCount: Int { 4 }
+
+        func encodeRaw(_ text: String) -> [Int] { self.base.encodeRaw(text) }
+        func tokenToSingleCharacter(tokenID: Int) -> Character? { self.base.tokenToSingleCharacter(tokenID: tokenID) }
+
+        func nextLogProbs(promptTokenIDs: [Int], emittedTokenIDs: [Int]) -> [Float]? {
+            self.base.nextLogProbs(promptTokenIDs: promptTokenIDs, emittedTokenIDs: emittedTokenIDs)
+        }
+
+        func nextLogProbs(promptTokenIDs: [Int], emittedTokenIDBatch: [[Int]]) -> [[Float]?] {
+            self.counter.batches += 1
+            self.counter.largest = max(self.counter.largest, emittedTokenIDBatch.count)
+            return emittedTokenIDBatch.map { self.base.nextLogProbs(promptTokenIDs: promptTokenIDs, emittedTokenIDs: $0) }
+        }
+    }
+
+    /// 分布を先にまとめて求めても，探索と採点の結果は 1 つずつ求めたときとまったく同じになる
+    func testBatchedDistributionsDoNotChangeResults() {
+        let batching = BatchingCharacterContext()
+        let config = ExperimentalTypoCorrectionConfig(languageModel: .zenz, beamSize: 8, topK: 16, nBest: 5)
+        let scenarios: [(String, InputStyle)] = [
+            ("かなかんじへんかん", .direct),
+            ("konobunshouhanaosimasu", .roman2kana),
+            ("konobjxp", .mapped(id: .defaultAZIK))
+        ]
+        for (input, inputStyle) in scenarios {
+            var composingText = ComposingText()
+            composingText.insertAtCursorPosition(input, inputStyle: inputStyle)
+            let batched = ZenzaiTypoCandidateGenerator.generate(
+                context: batching, leftSideContext: "一致検証", composingText: composingText, inputStyle: inputStyle,
+                experimentalConfig: config, cache: ZenzaiTypoGenerationCache()
+            )
+            let sequential = ZenzaiTypoCandidateGenerator.generate(
+                context: batching.base, leftSideContext: "一致検証", composingText: composingText, inputStyle: inputStyle,
+                experimentalConfig: config, cache: ZenzaiTypoGenerationCache()
+            )
+            XCTAssertEqual(batched, sequential, "\(inputStyle)")
+        }
+        let inputs = ["konobunshou", "konobunsyou", "konobun", "k", "kn", "ankake"].map { keys in
+            var composingText = ComposingText()
+            composingText.insertAtCursorPosition(keys, inputStyle: .roman2kana)
+            return composingText
+        }
+        XCTAssertEqual(
+            ZenzaiTypoCandidateGenerator.scoreInputs(
+                context: batching, leftSideContext: "", inputs: inputs, inputStyle: .roman2kana, cache: ZenzaiTypoGenerationCache()
+            ),
+            ZenzaiTypoCandidateGenerator.scoreInputs(
+                context: batching.base, leftSideContext: "", inputs: inputs, inputStyle: .roman2kana, cache: ZenzaiTypoGenerationCache()
+            )
+        )
+        XCTAssertGreaterThan(batching.counter.batches, 0)
+        XCTAssertLessThanOrEqual(batching.counter.largest, 4)
+    }
+
     func testIncrementalCheckpointMatchesFullSearchExactly() {
         let scenarios: [(String, InputStyle)] = [
             ("かなかんじへんかん", .direct),
