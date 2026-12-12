@@ -71,6 +71,8 @@ public final class KanaKanjiConverter {
     /// typo 探索の LM 補助キャッシュ。入力・プロンプト・モデルから決まる純粋なメモ化なので、
     /// composition の終了では捨てず、このConverterインスタンスの寿命に紐づける。
     private let zenzaiTypoCache = ZenzaiTypoGenerationCache()
+    /// `experimentalBestWholeConversion` が，読みの続きごとに引いた語を覚えておく入れ物。
+    private let bestPathLookupCache = BestPathLookupCache()
     private var zenzaiPersonalization: (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)?
     public private(set) var zenzStatus: String = ""
     private var dicdataStoreState: DicdataStoreState
@@ -480,6 +482,17 @@ public final class KanaKanjiConverter {
     /// 直前のLMベース typo correctionが行った探索量。性能テスト・診断用。
     var latestExperimentalTypoCorrectionMetrics: ZenzaiTypoGenerationMetrics {
         self.zenzaiTypoCache.lastMetrics
+    }
+
+    /// 辞書のファイルから読んだ語と、読みの続きごとに引いた語を覚えておくときの、語の数の上限(それぞれにかかる)。
+    /// 0(既定)なら覚えず、変換のたびにファイルから読む。
+    /// 似た読みを続けて何百回も変換する使い方で、変換の結果を変えずに速くする。覚えるぶんメモリを使う(1語におよそ100バイト)
+    public var maximumCachedDictionaryWordCount: Int {
+        get { self.converter.dicdataStore.maximumCachedWordCount }
+        set {
+            self.converter.dicdataStore.maximumCachedWordCount = newValue
+            self.bestPathLookupCache.maximumWordCount = newValue
+        }
     }
 
     /// 入力する言語が分かったらこの関数をなるべく早い段階で呼ぶことで、SpellCheckerの初期化が行われ、変換がスムーズになる
@@ -1487,6 +1500,29 @@ public final class KanaKanjiConverter {
             return ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
         }
         return self.processResult(inputData: inputData, result: result, options: options)
+    }
+
+    /// 読み(ひらがななど，打ったとおりの文字)の全体を変換したときの，いちばん点の高い候補の点と語の並びだけを返す実験的API。
+    ///
+    /// N_best = 1 の `requestCandidates` の `mainResults` のうち，読みの全体にあたる最初の候補の `value` と `data` とまったく同じ値を返す。
+    /// 候補の一覧や文字列を作らないので速い。似た読みをたくさん変換して点を比べるとき(打ち間違いの訂正の候補の絞り込み)に使う。
+    /// `maximumCachedDictionaryWordCount` を設定しておくと，辞書の語を読み直さないのでさらに速い。Zenzai と変換の途中の状態は使わない。
+    /// - Parameters:
+    ///   - reading: 変換する読み
+    ///   - options: 辞書・学習の設定
+    /// - Returns: この方法で求められない読みや設定のときは nil。点が同じ候補が並び，どれが 1 番目になるかが決まらないときは `data` だけが nil。
+    ///   どちらも，呼んだ側が `requestCandidates` で求める
+    /// - Warning: このAPIは experimental であり、予告なく変更または削除される可能性があります。
+    public func experimentalBestWholeConversion(of reading: String, options: ConvertRequestOptions) -> (value: PValue, data: [DicdataElement]?)? {
+        guard options.candidateRescorer == nil, options.candidateDetailRescorer == nil, options.singleWordRescorer == nil, options.pathScorer == nil,
+              !options.mergesSameSurfacePaths, !self.isClassicTypoCorrectionEnabled(options) else {
+            return nil
+        }
+        var composing = ComposingText()
+        composing.insertAtCursorPosition(reading, inputStyle: .direct)
+        self.dicdataStoreState.updateIfRequired(options: options)
+        return self.converter.bestPath(composing, lookupCache: self.bestPathLookupCache, dicdataStoreState: self.dicdataStoreState)
+            .map { ($0.value, $0.data) }
     }
 
     private func isClassicTypoCorrectionEnabled(_ options: ConvertRequestOptions) -> Bool {

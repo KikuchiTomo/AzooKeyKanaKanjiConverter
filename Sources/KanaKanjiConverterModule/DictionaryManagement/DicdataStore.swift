@@ -24,6 +24,16 @@ public final class DicdataStore {
     private var loudstxts: [String: Data] = [:]
     private var importedLoudses: Set<String> = []
     private var charsID: [Character: UInt8] = [:]
+    /// 辞書のファイル(loudstxt3)から読んだ語を、ファイルとノードの番号ごとに覚えておくときの、語の数の上限。0なら覚えない。
+    /// 似た読みを何百回も続けて変換するとき(打ち間違いの訂正の候補の絞り込み)に、同じ語を毎回ファイルから読み直さないために使う
+    var maximumCachedWordCount = 0 {
+        didSet {
+            self.cachedNodes = [:]
+            self.cachedWordCount = 0
+        }
+    }
+    private var cachedNodes: [String: [Int: [DicdataElement]]] = [:]
+    private var cachedWordCount = 0
 
     /// 辞書のエントリの最大長さ
     ///  - TODO: make this value as an option
@@ -498,14 +508,43 @@ public final class DicdataStore {
             // Default dictionary shards are stored under escaped identifiers with concatenated shard suffix
             let escaped = DictionaryBuilder.escapedIdentifier(identifier)
             let fileID = "\(escaped)\(key)"
+            let localIndices = value.map { $0 & DictionaryBuilder.localMask }
+            // ユーザ辞書と学習は実行中に更新されるので覚えない(ここで読むのは、本体の辞書と同じ場所にある同名のファイル)
+            if self.maximumCachedWordCount > 0, identifier != "user", identifier != "user_shortcuts", identifier != "memory" {
+                self.appendCachedDicdata(fileID: fileID, indices: localIndices, to: &data)
+                continue
+            }
             data.append(contentsOf: LOUDS.getDataForLoudstxt3(
                 fileID,
-                indices: value.map { $0 & DictionaryBuilder.localMask },
+                indices: localIndices,
                 cache: self.loudstxts[fileID],
                 dictionaryURL: self.dictionaryURL
             ))
         }
         return data
+    }
+
+    /// 辞書のファイルから indices のノードの語を、ファイルからまとめて読んだときと同じ順番で data に足す。覚えていないノードだけをファイルから読む
+    private func appendCachedDicdata(fileID: String, indices: [Int], to data: inout [DicdataElement]) {
+        let missing = indices.filter { self.cachedNodes[fileID]?[$0] == nil }
+        if !missing.isEmpty {
+            if self.cachedWordCount >= self.maximumCachedWordCount {
+                self.cachedNodes = [:]
+                self.cachedWordCount = 0
+            }
+            let binary = self.loudstxts[fileID] ?? LOUDS.loudstxt3Data(fileID, dictionaryURL: self.dictionaryURL)
+            for index in indices where self.cachedNodes[fileID]?[index] == nil {
+                let words = binary.map { LOUDS.parseLoudstxt3Binary(binary: $0, indices: [index]) } ?? []
+                self.cachedNodes[fileID, default: [:]][index] = words
+                self.cachedWordCount += max(words.count, 1)
+            }
+        }
+        guard let nodes = self.cachedNodes[fileID] else {
+            return
+        }
+        for index in indices {
+            data.append(contentsOf: nodes[index] ?? [])
+        }
     }
 
     /// 辞書データを取得する
