@@ -240,14 +240,16 @@ final class ZenzInferenceTurns: @unchecked Sendable {
             self.isHeld = true
             self.condition.unlock()
             var yields = false
-            let result = body {
-                if shouldStop() {
-                    return true
+            let result = withoutActuallyEscaping(shouldStop) { isCancelled in
+                body {
+                    if isCancelled() {
+                        return true
+                    }
+                    if self.hasWaiting {
+                        yields = true
+                    }
+                    return yields
                 }
-                if self.hasWaiting {
-                    yields = true
-                }
-                return yields
             }
             self.release()
             if !yields || shouldStop() {
