@@ -1077,7 +1077,7 @@ public final class KanaKanjiConverter {
         }
         // 外の言語モデルで文全体の候補を並べ直す(Zenzai を使わないときだけ)
         // 経路の点も再ランキングの点も足していない候補(1 語の入力の選び直しに使う)．経路の点を足した変換では nil
-        var plainCandidates: [Candidate]? = options.pathScorer == nil ? wholeSentenceUniqueCandidates : nil
+        let plainCandidates: [Candidate]? = options.pathScorer == nil ? wholeSentenceUniqueCandidates : nil
         if let rescorer = options.candidateRescorer, !options.zenzaiMode.enabled, wholeSentenceUniqueCandidates.count > 1 {
             var top = wholeSentenceUniqueCandidates.min(count: max(options.candidateRescoreCount, 1), sortedBy: {$0.value > $1.value})
             let bonus = rescorer(top.map(\.text))
@@ -1087,23 +1087,34 @@ public final class KanaKanjiConverter {
             }
         }
         // 1 番目になる候補が辞書の 1 語だけなら，辞書の値に singleWordRescorer の点を足して選び直す
-        if let rescorer = options.singleWordRescorer, !options.zenzaiMode.enabled, wholeSentenceUniqueCandidates.count > 1,
-           let best = wholeSentenceUniqueCandidates.max(by: {$0.value < $1.value}), best.data.count == 1 {
-            if plainCandidates == nil {
-                // 経路の点を足さずに求め直す(1 語になる入力は短い)．使い回すラティスには触らない
+        if let rescorer = options.singleWordRescorer, !options.zenzaiMode.enabled, wholeSentenceUniqueCandidates.count > 1 {
+            // 辞書の値の上位に scorer の点を足した候補
+            func rescored(_ candidates: [Candidate], with scorer: @Sendable ([String]) -> [Float]) -> [Candidate]? {
+                guard candidates.count > 1 else { return nil }
+                var top = candidates.min(count: max(options.candidateRescoreCount, 1), sortedBy: {$0.value > $1.value})
+                let bonus = scorer(top.map(\.text))
+                guard bonus.count == top.count else { return nil }
+                for index in top.indices { top[index].value += PValue(bonus[index]) }
+                return top
+            }
+            if let plainCandidates {
+                if let best = wholeSentenceUniqueCandidates.max(by: {$0.value < $1.value}), best.data.count == 1,
+                   let top = rescored(plainCandidates, with: rescorer) {
+                    wholeSentenceUniqueCandidates = top
+                }
+            } else if let detector = options.singleWordDetector, wholeSentenceUniqueCandidates.contains(where: {$0.data.count == 1}) {
+                // 経路の点を足した変換．経路の点は 1 語だけの入力を 2 語に分けることがある(かくす → 各ス)ので，経路の点を足した並びでは決めない．
+                // 候補に 1 語のものがあるときだけ，経路の点なしで求め直し(1 語になる入力は短い．使い回すラティスには触らない)，
+                // その並び(辞書の値 + singleWordDetector の点)の 1 番目が 1 語なら，経路の点を足さない変換と同じ候補を返す
                 let plain = self.converter.kana2lattice_all(
                     inputData,
                     N_best: options.N_best,
                     needTypoCorrection: self.isClassicTypoCorrectionEnabled(options),
                     dicdataStoreState: self.dicdataStoreState
                 )
-                plainCandidates = self.getUniqueCandidate(plain.result.getCandidateData().lazy.map { self.converter.processClauseCandidate($0) })
-            }
-            if let plainCandidates, plainCandidates.count > 1 {
-                var top = plainCandidates.min(count: max(options.candidateRescoreCount, 1), sortedBy: {$0.value > $1.value})
-                let bonus = rescorer(top.map(\.text))
-                if bonus.count == top.count {
-                    for index in top.indices { top[index].value += PValue(bonus[index]) }
+                let candidates = self.getUniqueCandidate(plain.result.getCandidateData().lazy.map { self.converter.processClauseCandidate($0) })
+                if let best = rescored(candidates, with: detector)?.max(by: {$0.value < $1.value}), best.data.count == 1,
+                   let top = rescored(candidates, with: rescorer) {
                     wholeSentenceUniqueCandidates = top
                 }
             }

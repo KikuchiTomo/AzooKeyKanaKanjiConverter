@@ -13,10 +13,15 @@ public struct ConvertRequestOptions: Sendable {
     /// Zenzai を使わない変換で，辞書のコストの上位 candidateRescoreCount 件にこの点数を足して並べ直す
     public var candidateRescorer: (@Sendable ([String]) -> [Float])?
     public var candidateRescoreCount: Int = 64
-    /// 経路の点(pathScorer)と candidateRescorer の点を足して 1 番目になる候補が辞書の 1 語だけのとき，それらの点の代わりに，辞書の値にこの点(対数．高いほどよい)を足して選び直す．nil なら使わない．
+    /// candidateRescorer の点を足して 1 番目になる候補が辞書の 1 語だけのとき，その点の代わりに，辞書の値にこの点(対数．高いほどよい)を足して選び直す．nil なら使わない．
     /// 1 語だけの入力には前後の語が無い．文字の並びの点は「その文字で始まる文」の出やすさなので，送り仮名の無い語(「作」)が送り仮名のある語(「作る」)より必ず高くなる．
-    /// そこで，1 語の候補どうしは辞書の値を重く見て比べる．Zenzai を使わない変換にだけ効く
+    /// そこで，1 語の候補どうしは辞書の値を重く見て比べる．Zenzai を使わない変換にだけ効く．
+    /// 経路の点(pathScorer)を足した変換では，singleWordDetector を渡したときだけ働く
     public var singleWordRescorer: (@Sendable ([String]) -> [Float])?
+    /// 経路の点(pathScorer)を足した変換で，1 語だけの入力かどうかを決めるのに使う点(経路の点を足さない変換のときの candidateRescorer と同じもの)．
+    /// 候補に 1 語のものがあるとき，経路の点なしで求め直した候補にこの点を足し，1 番目が辞書の 1 語なら，singleWordRescorer で選び直した候補を返す
+    /// (経路の点を足さない変換と同じ結果になる)．nil なら，経路の点を足した変換では 1 語だけの入力を特別に扱わない
+    public var singleWordDetector: (@Sendable ([String]) -> [Float])?
     /// ラティスの N-best で，同じ表記になる経路(語の区切りや品詞だけが違う経路)を点の高い 1 本にまとめる．
     /// N_best を増やさずに，文全体の候補の種類が増える．Zenzai を使わない変換にだけ効く
     public var mergesSameSurfacePaths: Bool = false
