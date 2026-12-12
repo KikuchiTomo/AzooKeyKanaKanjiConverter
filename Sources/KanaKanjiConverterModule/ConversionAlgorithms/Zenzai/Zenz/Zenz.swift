@@ -78,6 +78,14 @@ package final class Zenz {
             guard let zenzContext else {
                 return .error
             }
+            zenzContext.interruptionSlot.set(memoizationCache.interruption)
+            defer {
+                zenzContext.interruptionSlot.set(nil)
+                // 途中でやめた評価を，次の評価の続きとして使わない
+                if memoizationCache.interruption?.wasInterrupted == true {
+                    zenzContext.setPreviousEvaluationPrompt("")
+                }
+            }
             for candidate in candidates {
                 return ZenzCandidateEvaluator.evaluate(
                     context: zenzContext,
@@ -102,12 +110,15 @@ package final class Zenz {
         texts: [String],
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         maximumTreeTokens: Int,
-        maximumCandidates: Int
+        maximumCandidates: Int,
+        interruption: InferenceInterruption? = nil
     ) -> (scores: [Float?], evaluatedTokens: Int, decodedPromptTokens: Int) {
         self.turns.withTurn {
             guard let zenzContext else {
                 return (texts.map { _ in nil }, 0, 0)
             }
+            zenzContext.interruptionSlot.set(interruption)
+            defer { zenzContext.interruptionSlot.set(nil) }
             return ZenzCandidateEvaluator.scoreCandidates(
                 context: zenzContext,
                 input: convertTarget.toKatakana(),

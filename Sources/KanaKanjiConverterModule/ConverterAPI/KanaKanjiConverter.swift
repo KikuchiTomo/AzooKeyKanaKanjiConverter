@@ -68,6 +68,12 @@ public final class KanaKanjiConverter {
     /// 完全な入力・文脈・制約をキーにする純粋なメモ化結果。
     /// compositionではなく、このConverterインスタンスの寿命に紐づける。
     var zenzaiMemoizationCache = ZenzaiMemoizationCache()
+    /// この変換器の変換(`requestCandidates`)と候補の採点(`experimentalScoreCandidates`)の推論を，ほかのスレッドから途中でやめさせるための印。
+    /// 打ち間違いの訂正の探索には効かない。nil ならやめない。
+    /// - Warning: このAPIは experimental であり、予告なく変更または削除される可能性があります。
+    public var inferenceInterruption: InferenceInterruption? {
+        didSet { self.zenzaiMemoizationCache.interruption = self.inferenceInterruption }
+    }
     /// typo 探索の LM 補助キャッシュ。入力・プロンプト・モデルから決まる純粋なメモ化なので、
     /// composition の終了では捨てず、このConverterインスタンスの寿命に紐づける。
     private let zenzaiTypoCache = ZenzaiTypoGenerationCache()
@@ -156,6 +162,7 @@ public final class KanaKanjiConverter {
     /// compositionを終了せずに再計算可能なキャッシュだけを解放したい場合に利用します。
     public func purgeZenzaiMemoizationCache() {
         self.zenzaiMemoizationCache = .init()
+        self.zenzaiMemoizationCache.interruption = self.inferenceInterruption
         self.zenzaiTypoCache.invalidateAll()
     }
 
@@ -442,7 +449,8 @@ public final class KanaKanjiConverter {
             texts: texts,
             versionDependentConfig: options.zenzaiMode.versionDependentMode,
             maximumTreeTokens: maximumTreeTokens,
-            maximumCandidates: maximumCandidates
+            maximumCandidates: maximumCandidates,
+            interruption: self.inferenceInterruption
         )
         return ExperimentalCandidateScores(
             scores: result.scores,

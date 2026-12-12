@@ -268,6 +268,9 @@ final class ZenzDraftConversionCache: @unchecked Sendable {
 /// `stopComposition()`は入力中の状態だけを終了するAPIなので、このキャッシュは
 /// compositionを跨いで保持する。
 final class ZenzaiMemoizationCache: @unchecked Sendable {
+    /// この変換器の推論を途中でやめる印(KanaKanjiConverter.inferenceInterruption)
+    var interruption: InferenceInterruption?
+
     init(
         evaluationCapacity: Int = 256,
         resolvedConversionCapacity: Int = 64,
@@ -445,6 +448,19 @@ final class ZenzContext {
         self.sharedModel = sharedModel
         self.context = context
         self.batch = llama_batch_init(Int32(Self.batchCapacity), 0, 1)
+        self.installInterruption()
+    }
+
+    /// いま推論している呼び出しの，途中でやめる印(InferenceInterruption)
+    let interruptionSlot = InferenceInterruptionSlot()
+
+    private func installInterruption() {
+        llama_set_abort_callback(self.context, { data in
+            guard let data else {
+                return false
+            }
+            return Unmanaged<InferenceInterruptionSlot>.fromOpaque(data).takeUnretainedValue().interruptsNow()
+        }, Unmanaged.passUnretained(self.interruptionSlot).toOpaque())
     }
 
     deinit {
@@ -618,6 +634,7 @@ final class ZenzContext {
             throw ZenzError.couldNotLoadContext
         }
         self.context = context
+        self.installInterruption()
         self.branchSequences.removeAll()
         self.prevInputBySeq = [:]
         self.prevPromptBySeq = [:]
@@ -675,6 +692,11 @@ final class ZenzContext {
         }
         for i in tokens.indices.dropFirst(prefixCacheCount) {
             llama_batch_add(&self.batch, tokens[i], Int32(i), [seqId], logits: logits_start_index <= i)
+        }
+        // 途中でやめたときは，KV がどこまで埋まったか分からない。確かに残っている先頭だけを覚えておく
+        self.prevInputBySeq[seqId] = Array(tokens.prefix(prefixCacheCount))
+        if self.interruptionSlot.interruptsNow() {
+            return nil
         }
         // 評価
         if llama_decode(context, self.batch) != 0 {

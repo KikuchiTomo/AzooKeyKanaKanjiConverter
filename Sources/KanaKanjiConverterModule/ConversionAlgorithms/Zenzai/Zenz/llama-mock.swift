@@ -24,6 +24,7 @@ package func llama_context_default_params() -> llama_context_params { unimplemen
 package typealias llama_context = OpaquePointer
 package func llama_init_from_model(_: llama_model, _: llama_context_params) -> llama_context? { unimplemented() }
 package func llama_free(_: llama_context) {}
+package func llama_set_abort_callback(_: llama_context, _: (UnsafeMutableRawPointer?) -> Bool, _: UnsafeMutableRawPointer?) {}
 
 package typealias llama_model = OpaquePointer
 package typealias llama_vocab = OpaquePointer
