@@ -218,9 +218,7 @@ package final class Zenz {
 
 /// 1 つの native context を使う順番。
 ///
-/// 打ち間違いの訂正の探索は長い(1 回で数秒になることがある)ので，変換や候補の採点が待っていたら，探索の区切りで順番を譲る。
-/// 譲ったあとは，同じ探索を初めから呼び直す。探索は途中までの状態とモデルの出力を `ZenzaiTypoGenerationCache` に覚えているので，
-/// 求め終えた所は推論し直さず，結果も譲らなかったときと同じになる。
+/// 打ち間違いの訂正の探索は長い(1 回で数秒になることがある)ので，変換や候補の採点が待っていたら，探索の区切りで順番を譲り，済んだら続ける。
 final class ZenzInferenceTurns: @unchecked Sendable {
     private let condition = NSCondition()
     private var isHeld = false
@@ -241,32 +239,33 @@ final class ZenzInferenceTurns: @unchecked Sendable {
         return body()
     }
 
-    /// 譲れる推論。body に渡す shouldStop が true を返したら，body は途中でやめて戻る。譲るためにやめたときは，順番を待って呼び直す
+    /// 譲れる推論。body が区切りごとに shouldStop を呼ぶので，そのとき待っている呼び出しがあれば，順番を譲り，戻ってきたら続ける。
+    /// context は呼び出しのたびに token prefix を照合するので，あいだにほかの推論が入っても，続きの結果は変わらない
     func withYieldingTurn<T>(shouldStop: () -> Bool, _ body: (_ shouldStop: () -> Bool) -> T) -> T {
-        while true {
-            self.condition.lock()
-            while self.isHeld || self.waitingCount > 0 {
-                self.condition.wait()
-            }
-            self.isHeld = true
-            self.condition.unlock()
-            var yields = false
-            let result = withoutActuallyEscaping(shouldStop) { isCancelled in
-                body {
-                    if isCancelled() {
-                        return true
-                    }
-                    if self.hasWaiting {
-                        yields = true
-                    }
-                    return yields
+        self.takeYieldingTurn()
+        defer { self.release() }
+        return withoutActuallyEscaping(shouldStop) { isCancelled in
+            body {
+                if isCancelled() {
+                    return true
                 }
-            }
-            self.release()
-            if !yields || shouldStop() {
-                return result
+                if self.hasWaiting {
+                    self.release()
+                    self.takeYieldingTurn()
+                }
+                return isCancelled()
             }
         }
+    }
+
+    /// 待たせたくない呼び出しがすべて済んでから，順番を取る
+    private func takeYieldingTurn() {
+        self.condition.lock()
+        while self.isHeld || self.waitingCount > 0 {
+            self.condition.wait()
+        }
+        self.isHeld = true
+        self.condition.unlock()
     }
 
     private var hasWaiting: Bool {
