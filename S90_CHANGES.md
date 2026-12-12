@@ -17,3 +17,4 @@
 | 275ff03 | Linux でも，CPU の命令ごとの libggml-cpu-*.so を libllama.so と同じ場所から実行時に選んで読む(GGML_BACKEND_DL)．読まないと「no backends are loaded」でモデルを読めない | Linux 版で Zenzai を使う |
 | c6a9ba4 | 文全体の候補の文字列に外の言語モデルの点数(対数)を付ける口(`ConvertRequestOptions.candidateRescorer`)．Zenzai を使わない変換で，辞書のコストの上位 `candidateRescoreCount` 件にこの点数を足して並べ直す | 古典的な変換で同音の語を前後の文字のつながりから選ぶ(Hajime IME の文字 n-gram の言語モデル) |
 | 0bd95be | Linux で，Zenzai と jinen の推論のスレッドの数を，プロセスに割り当てられた CPU(`/proc/self/status` の `Cpus_allowed_list`)と cgroup v2 の CPU 時間の上限(`/sys/fs/cgroup/cpu.max`)の小さいほうに合わせる．Foundation の `activeProcessorCount` はどちらも見ないので，コンテナや taskset で絞った環境では使える CPU より多いスレッドで推論し，待ち合わせの空回りで桁違いに遅くなる．絞っていない環境とほかの OS では変わらない | コンテナや CPU を絞った環境で Zenzai を使う(評価・CI) |
+| dc6e01e | `candidateRescorer` の点を足して 1 番目になる候補が辞書の 1 語だけのとき，その点の代わりに，辞書の値に別の点(`ConvertRequestOptions.singleWordRescorer`)を足して選び直す．文字の並びの点は「その文字で始まる文」の出やすさなので，1 語だけの入力では送り仮名の無い語(「作」)が送り仮名のある語(「作る」)より必ず高くなる | 古典的な変換で 1 語だけを変換したときに，辞書でいちばん出やすい語を 1 番目にする |
