@@ -9,6 +9,8 @@ import SwiftUtils
 /// プロンプトは「[U+EE02 左文脈] U+EE00 読み(カタカナ) U+EE01」を NFKC にしたもの。出力は NFKC の表記。
 /// 変換は 1 トークンずつ進められる(beginConversion と advance)。呼び出し側が打鍵の合間に少しずつ進めるため。
 /// KV に置いたトークンを覚えておき，次の呼び出しでは共通の先頭を使い回す。ほかの呼び出しが挟まっても，足りない分を評価し直す。
+/// 変換の出力の見込み(ほかのモデルの変換など)を渡すと，見込みのトークンをまとめて評価し，貪欲法の出力と合っていた所まで一度に進む。
+/// 合っていたかは 1 トークンずつ確かめるので，出力は見込みによらず同じになる。
 /// 1 つのインスタンスは 1 つのスレッドから使う。
 /// - Warning: このAPIは experimental であり、予告なく変更または削除される可能性があります。
 public final class ExperimentalJinen {
@@ -31,9 +33,31 @@ public final class ExperimentalJinen {
 
         public fileprivate(set) var state: State = .running
         fileprivate var tokens: [Int32]
+        /// プロンプトのトークンの数
+        fileprivate let promptCount: Int
+        /// 出力の見込みのトークン。無ければ空
+        fileprivate let draft: [Int32]
+        /// 見込みの中で，次に出ると見る位置。合わなければ探し直す。見つからなければ nil
+        fileprivate var draftPosition: Int?
         fileprivate var output: [UInt8] = []
         fileprivate var logProbability: Float = 0
         fileprivate var remaining: Int
+
+        /// 出したトークンに合わせて，次に出ると見る見込みの位置を進める。外れていたら，見込みの残りから同じトークンを探して戻る
+        fileprivate mutating func followDraft(_ token: Int32) {
+            let expected = self.draftPosition ?? self.searchStart
+            if self.draftPosition != nil, expected < self.draft.count, self.draft[expected] == token {
+                self.draftPosition = expected + 1
+                return
+            }
+            if self.draftPosition != nil {
+                self.searchStart = expected
+            }
+            self.draftPosition = self.draft.indices.dropFirst(self.searchStart).first { self.draft[$0] == token }.map { $0 + 1 }
+        }
+
+        /// 見込みから外れたときに，戻る位置を探し始める所
+        fileprivate var searchStart = 0
     }
 
     #if Zenzai || ZenzaiCPU
@@ -43,9 +67,17 @@ public final class ExperimentalJinen {
     private var batch: llama_batch
     /// KV に置いたトークン(位置 0 から)
     private var placed: [llama_token] = []
+    /// 今のプロンプトで，もう求めた log P(表記のトークン, 出力の終わり | プロンプト)
+    private var knownScores: (prompt: [llama_token], scores: [[llama_token]: Float]) = ([], [:])
+    /// KV に置いたトークンごとの対数確率(前のトークンまでを条件にしたもの)。求めていない位置は nil
+    private var placedLogProbabilities: [Float?] = []
     private let vocabularySize: Int
     private let endOfOutput: llama_token
     private static let contextLength: Int32 = 512
+    /// プロンプトの残りがこれより多ければ，プロンプトの評価だけで 1 歩にする
+    private static let promptTokensPerMixedStep = 4
+    /// 見込みから外れたあと，見込みの続きに戻ったときに 1 回に確かめるトークンの数
+    private static let rejoinedDraftTokens = 8
 
     /// GGUF を読む。読めなければ投げる
     public init(modelURL: URL) throws {
@@ -93,14 +125,28 @@ public final class ExperimentalJinen {
     }
 
     /// 読み(ひらがな)を貪欲法で変換し始める。プロンプトを作れないときは nil
-    public func beginConversion(reading: String, leftContext: String, maximumLeftContextLength: Int = 40) -> ConversionProgress? {
-        guard !reading.isEmpty, let (prompt, _) = self.prompt(reading: reading, leftContext: leftContext, maximumLeftContextLength: maximumLeftContextLength) else {
+    /// - Parameter draft: 出力の見込みの表記。渡すと推論の回数が減る(出力は変わらない)
+    public func beginConversion(reading: String, leftContext: String, maximumLeftContextLength: Int = 40, draft: String? = nil) -> ConversionProgress? {
+        guard !reading.isEmpty, let (prompt, promptText) = self.prompt(reading: reading, leftContext: leftContext, maximumLeftContextLength: maximumLeftContextLength) else {
             return nil
         }
-        return ConversionProgress(tokens: prompt, remaining: reading.count * 2 + 8)
+        let remaining = reading.count * 2 + 8
+        let draftTokens = draft.map { self.tokens(of: $0.precomposedStringWithCompatibilityMapping, after: prompt, promptText: promptText) } ?? []
+        // 長すぎる見込みは使わない(KV に入らず，出力の上限も超える)
+        let usable = draftTokens.count <= remaining && prompt.count + draftTokens.count < Int(Self.contextLength)
+        return ConversionProgress(tokens: prompt, promptCount: prompt.count, draft: usable ? draftTokens : [], draftPosition: 0, remaining: remaining)
     }
 
-    /// 変換を 1 トークン進める(推論 1 回)。出し終えたら progress.state が finished になる
+    /// 読みを打っているあいだに，プロンプトの先頭のうち読みが延びても変わらない部分を KV に置いておく。変換の結果は変わらない
+    public func preparePrompt(reading: String, leftContext: String, maximumLeftContextLength: Int = 40) {
+        guard !reading.isEmpty, let (prompt, _) = self.prompt(reading: reading, leftContext: leftContext, maximumLeftContextLength: maximumLeftContextLength) else {
+            return
+        }
+        // 最後の 1 つは読みの終わりの印なので置かない
+        _ = self.place(Array(prompt.dropLast()))
+    }
+
+    /// 変換を 1 歩進める(推論 1 回)。見込みと合っているあいだは何トークンも進む。出し終えたら progress.state が finished になる
     public func advance(_ progress: inout ConversionProgress) {
         guard progress.state == .running else {
             return
@@ -109,24 +155,69 @@ public final class ExperimentalJinen {
             progress.state = .finished(nil)
             return
         }
-        progress.remaining -= 1
-        guard let row = self.logits(after: progress.tokens) else {
+        // プロンプトの評価が多く残っていれば，それだけで 1 歩にする(1 歩を短くするため)
+        let head = Array(progress.tokens.dropLast())
+        if head.count - self.placed.commonPrefix(with: head).count > Self.promptTokensPerMixedStep {
+            if !self.place(head) {
+                progress.state = .failed
+            }
+            return
+        }
+        let guess = self.guess(for: progress)
+        guard let last = progress.tokens.last, progress.tokens.count + guess.count < Int(Self.contextLength), self.place(head),
+              self.decode([last] + guess, from: head.count, allOutputs: true) else {
             progress.state = .failed
             return
         }
-        let normalizer = ZenzLogSumExp.compute(row, count: self.vocabularySize)
-        var best = 0
-        for index in 1 ..< self.vocabularySize where row[index] > row[best] {
-            best = index
+        let prompt = Array(progress.tokens.prefix(progress.promptCount))
+        if progress.tokens.count == progress.promptCount, !guess.isEmpty, guess == progress.draft {
+            // 見込みの表記の点数も，この 1 回の推論から分かる
+            if let score = self.sumOfLogProbabilities(of: guess + [self.endOfOutput], at: 0) {
+                self.remember(score, of: guess, after: prompt)
+            }
         }
-        progress.logProbability += row[best] - normalizer
-        if llama_vocab_is_eog(self.vocab, llama_token(best)) {
-            let text = String(decoding: progress.output, as: UTF8.self)
-            progress.state = .finished(text.isEmpty ? nil : Conversion(text: text, logProbability: progress.logProbability))
-            return
+        for index in 0 ... guess.count {
+            guard index == 0 || progress.remaining > 0 else {
+                progress.state = .finished(nil)
+                return
+            }
+            progress.remaining -= 1
+            guard let row = llama_get_logits_ith(self.context, Int32(index)) else {
+                progress.state = .failed
+                return
+            }
+            let normalizer = ZenzLogSumExp.compute(row, count: self.vocabularySize)
+            var best = 0
+            for candidate in 1 ..< self.vocabularySize where row[candidate] > row[best] {
+                best = candidate
+            }
+            progress.logProbability += row[best] - normalizer
+            if llama_vocab_is_eog(self.vocab, llama_token(best)) {
+                if llama_token(best) == self.endOfOutput {
+                    self.remember(progress.logProbability, of: Array(progress.tokens.dropFirst(progress.promptCount)), after: prompt)
+                }
+                let text = String(decoding: progress.output, as: UTF8.self)
+                progress.state = .finished(text.isEmpty ? nil : Conversion(text: text, logProbability: progress.logProbability))
+                return
+            }
+            progress.output += self.piece(llama_token(best))
+            progress.tokens.append(llama_token(best))
+            progress.followDraft(llama_token(best))
+            guard index < guess.count, guess[index] == llama_token(best) else {
+                return
+            }
         }
-        progress.output += self.piece(llama_token(best))
-        progress.tokens.append(llama_token(best))
+    }
+
+    /// 次に出ると見るトークンの並び
+    private func guess(for progress: ConversionProgress) -> [llama_token] {
+        guard let position = progress.draftPosition, position < progress.draft.count else {
+            return []
+        }
+        // 外れたあとに見込みへ戻ったときは，また外れることがあるので少しずつ確かめる
+        let generated = progress.tokens.count - progress.promptCount
+        let limit = generated == 0 ? progress.draft.count : Self.rejoinedDraftTokens
+        return Array(progress.draft[position...].prefix(limit))
     }
 
     /// 読み(ひらがな)を貪欲法で変換する。推論に失敗したとき，トークンの数の上限までに出力が終わらなかったときは nil
@@ -150,23 +241,58 @@ public final class ExperimentalJinen {
         }
         return texts.map { text in
             let continuation = self.tokens(of: text.precomposedStringWithCompatibilityMapping, after: prompt, promptText: promptText)
-            guard !continuation.isEmpty, prompt.count + continuation.count + 1 <= Int(Self.contextLength),
-                  self.place(Array(prompt.dropLast())) else {
+            guard !continuation.isEmpty, prompt.count + continuation.count + 1 <= Int(Self.contextLength) else {
                 return nil
             }
-            let input = [prompt[prompt.count - 1]] + continuation
-            guard self.decode(input, from: prompt.count - 1, allOutputs: true) else {
+            if self.knownScores.prompt == prompt, let known = self.knownScores.scores[continuation] {
+                return known
+            }
+            // 前に採点した表記と共通の先頭は，覚えた対数確率を使い，違う所からだけ評価する
+            // (共通の最後のトークンは，次のトークンの確率を求めるためにもう一度評価する)
+            let sequence = prompt + continuation
+            let shared = self.placedLogProbabilities.prefix(self.placed.commonPrefix(with: sequence).count).dropFirst(prompt.count)
+            let scored = Array(shared.prefix { $0 != nil }.compactMap { $0 })
+            let start = prompt.count - 1 + scored.count
+            guard self.place(Array(sequence.prefix(start))), self.decode(Array(sequence[start...]), from: start, allOutputs: true) else {
                 return nil
             }
-            var total: Float = 0
-            for (index, target) in (continuation + [self.endOfOutput]).enumerated() {
+            if let last = scored.last {
+                self.placedLogProbabilities[start] = last
+            }
+            var total = scored.reduce(0, +)
+            for (index, target) in (sequence[(start + 1)...] + [self.endOfOutput]).enumerated() {
                 guard let row = llama_get_logits_ith(self.context, Int32(index)) else {
                     return nil
                 }
-                total += row[Int(target)] - ZenzLogSumExp.compute(row, count: self.vocabularySize)
+                let logProbability = row[Int(target)] - ZenzLogSumExp.compute(row, count: self.vocabularySize)
+                total += logProbability
+                if start + 1 + index < self.placedLogProbabilities.count {
+                    self.placedLogProbabilities[start + 1 + index] = logProbability
+                }
             }
+            self.remember(total, of: continuation, after: prompt)
             return total
         }
+    }
+
+    /// 直前に評価した並びの index 番目からのロジットで，targets の対数確率を足す。ロジットが無ければ nil
+    private func sumOfLogProbabilities(of targets: [llama_token], at index: Int) -> Float? {
+        var total: Float = 0
+        for (offset, target) in targets.enumerated() {
+            guard let row = llama_get_logits_ith(self.context, Int32(index + offset)) else {
+                return nil
+            }
+            total += row[Int(target)] - ZenzLogSumExp.compute(row, count: self.vocabularySize)
+        }
+        return total
+    }
+
+    /// 求めた点数を覚える(今のプロンプトのぶんだけ)
+    private func remember(_ score: Float, of continuation: [llama_token], after prompt: [llama_token]) {
+        if self.knownScores.prompt != prompt {
+            self.knownScores = (prompt, [:])
+        }
+        self.knownScores.scores[continuation] = score
     }
 
     /// プロンプトのトークンと文字列
@@ -180,20 +306,12 @@ public final class ExperimentalJinen {
         return (prompt, text)
     }
 
-    /// tokens の最後のトークンの次のロジット。最後を除いた部分は KV に置いたもの(共通の先頭)を使い回す
-    private func logits(after tokens: [llama_token]) -> UnsafeMutablePointer<Float>? {
-        guard let last = tokens.last, tokens.count < Int(Self.contextLength), self.place(Array(tokens.dropLast())),
-              self.decode([last], from: tokens.count - 1, allOutputs: false) else {
-            return nil
-        }
-        return llama_get_logits_ith(self.context, -1)
-    }
-
     /// KV がちょうど tokens になるようにする(共通の先頭は残し，違う部分を消して評価し直す)
     private func place(_ tokens: [llama_token]) -> Bool {
         let common = self.placed.commonPrefix(with: tokens).count
         llama_memory_seq_rm(llama_get_memory(self.context), 0, llama_pos(common), -1)
         self.placed = Array(tokens.prefix(common))
+        self.placedLogProbabilities = Array(self.placedLogProbabilities.prefix(common))
         guard common < tokens.count else {
             return true
         }
@@ -219,9 +337,11 @@ public final class ExperimentalJinen {
             // 途中まで置いたかわからないので，KV を空にする
             llama_memory_seq_rm(llama_get_memory(self.context), 0, 0, -1)
             self.placed = []
+            self.placedLogProbabilities = []
             return false
         }
         self.placed += tokens
+        self.placedLogProbabilities += Array(repeating: nil, count: tokens.count)
         return true
     }
 
@@ -252,9 +372,11 @@ public final class ExperimentalJinen {
         throw ZenzError.couldNotLoadModel(path: modelURL.path)
     }
 
-    public func beginConversion(reading: String, leftContext: String, maximumLeftContextLength: Int = 40) -> ConversionProgress? {
+    public func beginConversion(reading: String, leftContext: String, maximumLeftContextLength: Int = 40, draft: String? = nil) -> ConversionProgress? {
         nil
     }
+
+    public func preparePrompt(reading: String, leftContext: String, maximumLeftContextLength: Int = 40) {}
 
     public func advance(_ progress: inout ConversionProgress) {
         progress.state = .failed
