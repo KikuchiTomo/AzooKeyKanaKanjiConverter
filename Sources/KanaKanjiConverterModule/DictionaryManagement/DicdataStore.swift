@@ -320,6 +320,8 @@ public final class DicdataStore {
             generator.register(typoCorrectionGenerator)
         }
         var targetLOUDS: [String: LOUDS.MovingTowardPrefixSearchHelper] = [:]
+        // 辞書を引いた順。Dictionaryの並びは実行ごとに変わるので、結果はこの順に取り出す
+        var targetLOUDSKeys: [String] = []
         var stringToInfo: [([Character], (endIndex: Lattice.LatticeIndex, penalty: PValue))] = []
         // 動的辞書（一時学習データ、動的ユーザ辞書）から取り出されたデータ
         var dynamicDicdata: [Int: [DicdataElement]] = [:]
@@ -340,6 +342,7 @@ public final class DicdataStore {
                 withMutableValue(&targetLOUDS[key]) { helper in
                     if helper == nil, let louds = self.loadLOUDS(query: key, state: state) {
                         helper = LOUDS.MovingTowardPrefixSearchHelper(louds: louds)
+                        targetLOUDSKeys.append(key)
                     }
                     guard helper != nil else {
                         return
@@ -417,11 +420,12 @@ public final class DicdataStore {
                     }
                 }
             ),
-            targetLOUDS.map {
-                ($0.key, $0.value.indicesInDepth(depth: minCount - 1 ..< .max))
+            targetLOUDSKeys.compactMap { key in
+                targetLOUDS[key].map { (key, $0.indicesInDepth(depth: minCount - 1 ..< .max)) }
             },
-            dynamicDicdata.flatMap {
-                minCount < $0.key + 1 ? $0.value : []
+            // 読みの短い順に並べる（Dictionaryの並びのままだと、実行ごとに順番が変わる）
+            dynamicDicdata.keys.sorted().flatMap { depth in
+                minCount < depth + 1 ? dynamicDicdata[depth, default: []] : []
             }
         )
     }
@@ -444,10 +448,12 @@ public final class DicdataStore {
 
     package func getDicdataFromLoudstxt3(identifier: String, indices: some Sequence<Int>, state: DicdataStoreState) -> [DicdataElement] {
         // Group indices by shard
-        let dict = [Int: [Int]].init(grouping: indices, by: { $0 >> DictionaryBuilder.shardShift })
+        // シャードの番号の順に読む。Dictionaryの並びは実行ごとに変わり、そのまま読むと辞書データの順番が実行ごとに変わる。
+        // 値が同じ候補の順番と、読みの長さだけが違う同じ表記の語のどちらが残るか（getUniqueCandidate）は、この順番で決まる
+        let shards = [Int: [Int]].init(grouping: indices, by: { $0 >> DictionaryBuilder.shardShift }).sorted { $0.key < $1.key }
         var data: [DicdataElement] = []
         if identifier == "user", let userDictionaryURL = state.userDictionaryURL {
-            for (key, value) in dict {
+            for (key, value) in shards {
                 let fileID = "\(identifier)\(key)"
                 data.append(contentsOf: LOUDS.getUserDictionaryDataForLoudstxt3(
                     fileID,
@@ -461,7 +467,7 @@ public final class DicdataStore {
             }
         }
         if identifier == "user_shortcuts", let userDictionaryURL = state.userDictionaryURL {
-            for (key, value) in dict {
+            for (key, value) in shards {
                 let fileID = "\(identifier)\(key)"
                 data.append(contentsOf: LOUDS.getUserShortcutsDataForLoudstxt3(
                     fileID,
@@ -475,7 +481,7 @@ public final class DicdataStore {
             }
         }
         if identifier == "memory", let memoryURL = state.memoryURL {
-            for (key, value) in dict {
+            for (key, value) in shards {
                 let fileID = "\(identifier)\(key)"
                 data.append(contentsOf: LOUDS.getMemoryDataForLoudstxt3(
                     fileID,
@@ -488,7 +494,7 @@ public final class DicdataStore {
                 $0.metadata = .isLearned
             }
         }
-        for (key, value) in dict {
+        for (key, value) in shards {
             // Default dictionary shards are stored under escaped identifiers with concatenated shard suffix
             let escaped = DictionaryBuilder.escapedIdentifier(identifier)
             let fileID = "\(escaped)\(key)"
@@ -681,20 +687,20 @@ public final class DicdataStore {
         }
 
         result.append(
-            contentsOf: self.getDicdataFromLoudstxt3(identifier: first, indices: Set(prefixIndices), state: state)
+            contentsOf: self.getDicdataFromLoudstxt3(identifier: first, indices: Set(prefixIndices).sorted(), state: state)
                 .filter { Self.predictionUsable[$0.rcid] }
         )
         var userDictIndices = self.startingFromPrefixSearch(query: "user", charIDs: charIDs, maxCount: maxCount, state: state)
         if includeExactMatch, userDictIndices.count < maxCount {
             userDictIndices.append(contentsOf: self.perfectMatchingSearch(query: "user", charIDs: charIDs, state: state))
         }
-        result.append(contentsOf: self.getDicdataFromLoudstxt3(identifier: "user", indices: Set(consume userDictIndices), state: state))
+        result.append(contentsOf: self.getDicdataFromLoudstxt3(identifier: "user", indices: Set(consume userDictIndices).sorted(), state: state))
         if state.learningMemoryManager.enabled {
             var memoryDictIndices = self.startingFromPrefixSearch(query: "memory", charIDs: charIDs, maxCount: maxCount, state: state)
             if includeExactMatch, memoryDictIndices.count < maxCount {
                 memoryDictIndices.append(contentsOf: self.perfectMatchingSearch(query: "memory", charIDs: charIDs, state: state))
             }
-            result.append(contentsOf: self.getDicdataFromLoudstxt3(identifier: "memory", indices: Set(consume memoryDictIndices), state: state))
+            result.append(contentsOf: self.getDicdataFromLoudstxt3(identifier: "memory", indices: Set(consume memoryDictIndices).sorted(), state: state))
             result.append(contentsOf: state.learningMemoryManager.temporaryPrefixMatch(charIDs: charIDs))
         }
         return result
