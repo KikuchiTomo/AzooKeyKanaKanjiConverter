@@ -13,6 +13,10 @@ public struct ConvertRequestOptions: Sendable {
     /// Zenzai を使わない変換で，辞書のコストの上位 candidateRescoreCount 件にこの点数を足して並べ直す
     public var candidateRescorer: (@Sendable ([String]) -> [Float])?
     public var candidateRescoreCount: Int = 64
+    /// candidateRescorer の点を足して 1 番目になる候補が辞書の 1 語だけのとき，その点の代わりに，辞書の値にこの点(対数．高いほどよい)を足して選び直す．nil なら使わない．
+    /// 1 語だけの入力には前後の語が無い．文字の並びの点は「その文字で始まる文」の出やすさなので，送り仮名の無い語(「作」)が送り仮名のある語(「作る」)より必ず高くなる．
+    /// そこで，1 語の候補どうしは辞書の値を重く見て比べる．Zenzai を使わない変換にだけ効く
+    public var singleWordRescorer: (@Sendable ([String]) -> [Float])?
 
     public enum PredictionMode: Sendable, Equatable {
         case autoMix
