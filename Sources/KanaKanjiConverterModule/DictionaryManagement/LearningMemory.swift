@@ -582,6 +582,11 @@ struct TemporalLearningMemoryTrie {
         return (indices.mapValues { items in items.map { self.dicdata[$0] }}, availableMaxIndex)
     }
 
+    /// 子のノードを文字のIDの順に返す。`children`（Dictionary）の並びは実行ごとに変わるので、たどる順番をこれで決める
+    private func orderedChildren(of index: Int) -> [Int] {
+        nodes[index].children.sorted { $0.key < $1.key }.map(\.value)
+    }
+
     func prefixMatch(chars: [UInt8]) -> [DicdataElement] {
         var index = 0
         for char in chars {
@@ -591,10 +596,10 @@ struct TemporalLearningMemoryTrie {
                 return []
             }
         }
-        var nodeIndices: [Int] = Array(nodes[index].children.values)
+        var nodeIndices: [Int] = self.orderedChildren(of: index)
         var indices: [Int] = nodes[index].dataIndices
         while let index = nodeIndices.popLast() {
-            nodeIndices.append(contentsOf: nodes[index].children.values)
+            nodeIndices.append(contentsOf: self.orderedChildren(of: index))
             indices.append(contentsOf: nodes[index].dataIndices)
         }
         return indices.map {self.dicdata[$0]}
@@ -610,10 +615,10 @@ struct TemporalLearningMemoryTrie {
             if matchingNodes.isEmpty { return [] }
         }
         var indices = Array(matchingNodes.flatMap { self.nodes[$0].dataIndices }.prefix(maxCount))
-        var pending = matchingNodes.flatMap { self.nodes[$0].children.values }
+        var pending = matchingNodes.flatMap { self.orderedChildren(of: $0) }
         while indices.count < maxCount, let index = pending.popLast() {
             indices.append(contentsOf: self.nodes[index].dataIndices.prefix(maxCount - indices.count))
-            pending.append(contentsOf: self.nodes[index].children.values)
+            pending.append(contentsOf: self.orderedChildren(of: index))
         }
         return indices.map { self.dicdata[$0] }
     }
