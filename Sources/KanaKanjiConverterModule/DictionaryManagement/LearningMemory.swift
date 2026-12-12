@@ -181,6 +181,12 @@ struct LongTermLearningMemory {
         }
     }
 
+    /// 忘れる語
+    private struct ForgetTarget: Hashable {
+        var word: String
+        var ruby: String
+    }
+
     /// 一時記憶と長期記憶の学習データをマージする
     static func merge(tempTrie: consuming TemporalLearningMemoryTrie, forgetTargets: [DicdataElement] = [], directoryURL: URL, maxMemoryCount: Int, char2UInt8: [Character: UInt8]) throws {
         // MARK: `.pause`ファイルが存在する場合、`merge`を行う前に`.2`ファイルの復活を試み、失敗した場合は`merge`を諦める。
@@ -211,7 +217,8 @@ struct LongTermLearningMemory {
 
         debug("LongTermLearningMemory merge entryCount", entryCount, ltMetadata.count)
 
-        let forgetTargetWords = Set(forgetTargets.map { $0.word })
+        // 表記と読みの両方で見分ける．表記だけで見分けると，同じ表記で読みの違う語の学習まで消える
+        let forgetTargetWords = Set(forgetTargets.map { ForgetTarget(word: $0.word, ruby: $0.ruby) })
         // それぞれのloudstxt3ファイルに対して処理を行う
         shards: for loudstxtIndex in 0 ..< (Int(entryCount) + txtFileSplit - 1) / txtFileSplit {
             let url = loudsTxt3FileURL("\(loudstxtIndex)", asTemporaryFile: false, directoryURL: directoryURL)
@@ -249,8 +256,8 @@ struct LongTermLearningMemory {
                 var newDicdata: [DicdataElement] = []
                 var newMetadata: [MetadataElement] = []
                 for (dicdataElement, metadataElement) in zip(elements, metadata) {
-                    // 忘却対象である場合は弾く（粗いチェック）
-                    if forgetTargetWords.contains(dicdataElement.word) {
+                    // 忘却対象である場合は弾く(品詞は見分けない)
+                    if forgetTargetWords.contains(ForgetTarget(word: dicdataElement.word, ruby: dicdataElement.ruby)) {
                         debug("LongTermLearningMemory merge stopped because it is a forget target", dicdataElement)
                         continue
                     }
