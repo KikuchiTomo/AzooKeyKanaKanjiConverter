@@ -1050,7 +1050,11 @@ public final class KanaKanjiConverter {
         // テンプレート候補の `text` は表示用に展開済みなので、ラティスや辞書候補との比較には元の表記を使う。
         let prefixText = prefixCandidate.map { self.prefixText(of: $0) }
         // 比較的大きい配列（〜1000、2000程度の候補が含まれることがある）
-        let clauseResult = result.result.getCandidateData()
+        // 外の点で上位だけを並べ直す変換では，その上位と最初の文節の候補だけを組み立てる
+        let rescores = (options.candidateRescorer != nil || options.candidateDetailRescorer != nil) && !options.zenzaiMode.enabled
+        let resultPaths: ResultPaths? = rescores && !options.requireJapanesePrediction.isEnabled && prefixText == nil
+            ? ResultPaths(result.result.prevs, converter: self.converter) : nil
+        let clauseResult = resultPaths?.firstClauseData() ?? result.result.getCandidateData()
         if clauseResult.isEmpty {
             self.invalidateStablePredictionCandidateCache()
             let candidates = self.candidates(
@@ -1064,7 +1068,9 @@ public final class KanaKanjiConverter {
         var bestCandidateDataForPrediction: CandidateData?
         // 文章全体を変換した場合の候補上位5件を作る（不要なときはlazyで中間配列を避ける）
         var wholeSentenceUniqueCandidates: [Candidate]
-        if options.requireJapanesePrediction.isEnabled {
+        if let resultPaths {
+            wholeSentenceUniqueCandidates = resultPaths.topCandidates(limit: max(options.candidateRescoreCount, 2))
+        } else if options.requireJapanesePrediction.isEnabled {
             let clauseResultCandidates = clauseResult.map { self.converter.processClauseCandidate($0) }
             let candidatePairs = zip(clauseResult, clauseResultCandidates)
             let prefixPairs = prefixText.map { text in candidatePairs.filter { $0.1.text.hasPrefix(text) } } ?? []
@@ -1078,7 +1084,7 @@ public final class KanaKanjiConverter {
         // 外の言語モデルで文全体の候補を並べ直す(Zenzai を使わないときだけ)
         // 経路の点も再ランキングの点も足していない候補(1 語の入力の選び直しに使う)．経路の点を足した変換では nil
         let plainCandidates: [Candidate]? = options.pathScorer == nil ? wholeSentenceUniqueCandidates : nil
-        if options.candidateRescorer != nil || options.candidateDetailRescorer != nil, !options.zenzaiMode.enabled, wholeSentenceUniqueCandidates.count > 1 {
+        if rescores, wholeSentenceUniqueCandidates.count > 1 {
             var top = wholeSentenceUniqueCandidates.min(count: max(options.candidateRescoreCount, 1), sortedBy: {$0.value > $1.value})
             let bonus = options.candidateDetailRescorer?(top, inputData.convertTarget) ?? options.candidateRescorer?(top.map(\.text)) ?? []
             if bonus.count == top.count {
@@ -1442,6 +1448,10 @@ public final class KanaKanjiConverter {
     }
 
     public func getAppropriateActions(_ candidate: Candidate) -> [CompleteAction] {
+        // 対象は短い括弧の組だけ(UTF-8 で 6 バイトまで)
+        guard candidate.text.utf8.count <= 6 else {
+            return []
+        }
         if ["[]", "()", "｛｝", "〈〉", "〔〕", "（）", "「」", "『』", "【】", "{}", "<>", "《》", "\"\"", "\'\'", "””"].contains(candidate.text) {
             return [.moveCursor(-1)]
         }

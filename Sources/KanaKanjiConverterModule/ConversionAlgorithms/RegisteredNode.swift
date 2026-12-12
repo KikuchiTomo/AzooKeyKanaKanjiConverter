@@ -9,6 +9,10 @@ final class RegisteredNodePayload {
 
     let data: DicdataElement
     let range: Lattice.LatticeRange
+    /// 読みの文字数
+    private(set) lazy var rubyCount = self.data.ruby.count
+    /// 語のすべての文字が`isPlain`か
+    private(set) lazy var isPlainWord = self.data.word.unicodeScalars.allSatisfy(RegisteredNodePayload.isPlain)
 }
 
 /// 始点からあるノードまでの経路のうち，次にどのノードへつながるかに依らない部分。
@@ -20,6 +24,8 @@ final class RegisteredPath {
     let constraintMatchedUTF8Count: UInt16
     let surfaceHash: UInt64
     let history: ConvertRequestOptions.PathHistory
+    /// `summary(_:)`で求めたもの
+    var cachedSummary: PathSummary?
 
     init(
         payload: RegisteredNodePayload,

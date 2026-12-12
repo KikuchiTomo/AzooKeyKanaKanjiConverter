@@ -192,7 +192,7 @@ public struct Candidate: Sendable, Equatable {
     /// テンプレートをパースして、変換候補のテキストを生成する。
     public static func parseTemplate(_ text: String) -> String {
         // MARK: Coarse Filtering: タグが入っていなければそもそも調べる必要なし
-        guard text.contains("<") else {
+        guard text.utf8.contains(UInt8(ascii: "<")) else {
             return text
         }
         // MARK: Fine Filtering: 正確にチェックする
