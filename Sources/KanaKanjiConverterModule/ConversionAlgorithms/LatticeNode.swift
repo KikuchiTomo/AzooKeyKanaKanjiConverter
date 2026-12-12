@@ -43,6 +43,17 @@ public final class LatticeNode {
         }
     }
     private var registeredNodePayload: RegisteredNodePayload?
+    private var cachedIsRemoved: Bool?
+
+    /// 変換に使わない，値の低すぎる語か(`DicdataStore.shouldBeRemoved(data:)`)。1キーごとに何度も聞くので，1回だけ計算する
+    func shouldBeRemoved(_ dicdataStore: DicdataStore) -> Bool {
+        if let cachedIsRemoved {
+            return cachedIsRemoved
+        }
+        let isRemoved = dicdataStore.shouldBeRemoved(data: self.data)
+        self.cachedIsRemoved = isRemoved
+        return isRemoved
+    }
 
     /// `EOS`に対応するノード。
     static var EOSNode: LatticeNode {

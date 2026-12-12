@@ -80,7 +80,7 @@ extension Kana2Kanji {
                 if node.prevs.isEmpty {
                     continue
                 }
-                if self.dicdataStore.shouldBeRemoved(data: node.data) {
+                if node.shouldBeRemoved(self.dicdataStore) {
                     continue
                 }
                 // 生起確率を取得する。
@@ -128,6 +128,16 @@ extension Kana2Kanji {
             return
         }
         let ccLine = self.dicdataStore.getCCLatter(node.data.rcid).ccLine
+        // 枠が埋まっていて，いちばん良い経路でも最下位を上回らない組には，登録されるものが無い
+        func accepts(_ group: NextNodeGroups.Group) -> Bool {
+            guard group.prevs.nodes.count == nBest, let last = group.prevs.nodes.last else {
+                return true
+            }
+            return !(last.totalValue >= (ccLine?[group.lcid] ?? -25) + bestValue)
+        }
+        guard nextNodes.input.contains(where: accepts) || nextNodes.surface.contains(where: accepts) else {
+            return
+        }
         let word = node.data.word
         let surfaceHashes: [UInt64] = mergesSameSurface ? prevs.nodes.map { RegisteredNode.surfaceHash($0.surfaceHash, appending: word) } : []
         let values = node.values
@@ -137,10 +147,6 @@ extension Kana2Kanji {
         func update(_ group: NextNodeGroups.Group) {
             // クラスの連続確率を計算する。
             let ccValue: PValue = ccLine?[group.lcid] ?? -25
-            // 枠が埋まっていて，いちばん良い経路でも最下位を上回らないなら，登録されるものは無い
-            if group.prevs.nodes.count == nBest, let last = group.prevs.nodes.last, last.totalValue >= ccValue + bestValue {
-                return
-            }
             var nodes: [RegisteredNode] = []
             swap(&nodes, &group.prevs.nodes)
             nodes.reserveCapacity(nBest)
@@ -182,10 +188,10 @@ extension Kana2Kanji {
             }
             swap(&nodes, &group.prevs.nodes)
         }
-        for group in nextNodes.input {
+        for group in nextNodes.input where accepts(group) {
             update(group)
         }
-        for group in nextNodes.surface {
+        for group in nextNodes.surface where accepts(group) {
             update(group)
         }
     }

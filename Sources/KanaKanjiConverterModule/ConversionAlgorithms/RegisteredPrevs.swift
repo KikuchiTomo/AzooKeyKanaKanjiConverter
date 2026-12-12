@@ -76,7 +76,7 @@ struct NextNodeGroups {
         /// すでに経路が登録されているノード(入れ物ごと)
         var registered: [ObjectIdentifier: [LatticeNode]] = [:]
         var order: [RegisteredPrevs] = []
-        for node in nodes where !self.dicdataStore.shouldBeRemoved(data: node.data) {
+        for node in nodes where !node.shouldBeRemoved(self.dicdataStore) {
             if let prevs = node.registeredPrevs, !prevs.nodes.isEmpty {
                 if registered[ObjectIdentifier(prevs)] == nil {
                     order.append(prevs)

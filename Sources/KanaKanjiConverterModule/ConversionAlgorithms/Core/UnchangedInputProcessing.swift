@@ -36,7 +36,7 @@ extension Kana2Kanji {
                 if node.prevs.isEmpty {
                     continue
                 }
-                if self.dicdataStore.shouldBeRemoved(data: node.data) {
+                if node.shouldBeRemoved(self.dicdataStore) {
                     continue
                 }
                 self.updateResultNode(with: node, resultNode: result, pathScorer: pathScorer)

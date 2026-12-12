@@ -90,13 +90,14 @@ extension Kana2Kanji {
                     if node.prevs.isEmpty {
                         continue
                     }
-                    if self.dicdataStore.shouldBeRemoved(data: node.data) {
-                        continue
-                    }
                     // 変換した文字数
                     let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                     if nextIndex.surfaceIndex != surfaceCount {
-                        self.updateNextNodes(with: node, nextNodes: addedNodeGroups.groups(at: nextIndex), nBest: N_best, mergesSameSurface: mergesSameSurface)
+                        let nextNodes = addedNodeGroups.groups(at: nextIndex)
+                        if nextNodes.input.isEmpty && nextNodes.surface.isEmpty || node.shouldBeRemoved(self.dicdataStore) {
+                            continue
+                        }
+                        self.updateNextNodes(with: node, nextNodes: nextNodes, nBest: N_best, mergesSameSurface: mergesSameSurface)
                     }
                 }
             }
@@ -115,7 +116,7 @@ extension Kana2Kanji {
                     continue
                 }
                 // この関数はこの時点で呼び出して、後のnode.registered.isEmptyで最終的に弾くのが良い。
-                if self.dicdataStore.shouldBeRemoved(data: node.data) {
+                if node.shouldBeRemoved(self.dicdataStore) {
                     continue
                 }
                 // 生起確率を取得する。
