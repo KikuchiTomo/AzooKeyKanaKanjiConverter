@@ -19,6 +19,8 @@ public struct ConvertRequestOptions: Sendable {
     /// ラティスの探索の中で，経路の表記(文字の並び)に外の言語モデルの点を足す．nil なら使わない．Zenzai を使わない変換にだけ効く．
     /// 同じセッションの中では同じ設定で呼ぶこと(前の変換のラティスを使い回すので，途中で変えると点が混ざる)
     public var pathScorer: PathScorer?
+    /// Zenzai を使う変換でも，Zenzai に見せる下書きの探索に pathScorer の点を足すか(試作．既定は足さない)
+    public var scoresPathsWithZenzai: Bool = false
 
     public struct PathScorer: Sendable {
         /// 経路(histories)のそれぞれに語(word)を足したときの点(対数．高いほどよい)を，同じ順に返す．文末では word に nil を渡す

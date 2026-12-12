@@ -194,6 +194,7 @@ extension Kana2Kanji {
         requestRichCandidates: Bool,
         personalizationMode: (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)?,
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
+        pathScorer: ConvertRequestOptions.PathScorer? = nil,
         dicdataStoreState: DicdataStoreState
     ) -> (result: LatticeNode, lattice: Lattice, cache: ZenzaiCache) {
         let latticeInputData = Self.zenzaiLatticeInputData(for: inputData)
@@ -341,6 +342,7 @@ extension Kana2Kanji {
                     N_best: 2,
                     needTypoCorrection: false,
                     preprocessedLattice: preprocessedLattice,
+                    pathScorer: pathScorer,
                     dicdataStoreState: dicdataStoreState
                 )
             } else {
@@ -352,6 +354,7 @@ extension Kana2Kanji {
                     N_best: constrainedNBest,
                     constraint: constraint,
                     preprocessedLattice: preprocessedLattice,
+                    pathScorer: pathScorer,
                     dicdataStoreState: dicdataStoreState
                 )
             }
@@ -465,6 +468,7 @@ extension Kana2Kanji {
                                     N_best: 3,
                                     constraint: normalizedAlternativeConstraint,
                                     preprocessedLattice: lattice,
+                                    pathScorer: pathScorer,
                                     dicdataStoreState: dicdataStoreState
                                 )
                                 let candidates = draftResult.result.getCandidateData().map(self.processClauseCandidate)

@@ -76,6 +76,7 @@ extension Kana2Kanji {
         N_best: Int,
         constraint: PrefixConstraint,
         preprocessedLattice: Lattice? = nil,
+        pathScorer: ConvertRequestOptions.PathScorer? = nil,
         dicdataStoreState: DicdataStoreState
     ) -> (result: LatticeNode, lattice: Lattice) {
         debug("新規に計算を行います。inputされた文字列は\(inputData.input.count)文字分の\(inputData.convertTarget)。制約は\(constraint)")
@@ -83,6 +84,7 @@ extension Kana2Kanji {
         let inputCount: Int = inputData.input.count
         let surfaceCount = inputData.convertTarget.count
         let indexMap = LatticeDualIndexMap(inputData)
+        let pathScoreReading: [Character] = pathScorer?.wordScore == nil ? [] : Array(inputData.convertTarget)
         let latticeIndices = indexMap.indices(inputCount: inputCount, surfaceCount: surfaceCount)
         let lattice: Lattice
         if let preprocessedLattice {
@@ -124,7 +126,8 @@ extension Kana2Kanji {
                 if node.prevs.isEmpty {
                     continue
                 }
-                if N_best == 1, let previous = node.prevs.first {
+                // 経路の点を足すときは，1 本だけ残す場合も下の一般の計算を通す
+                if N_best == 1, pathScorer == nil, let previous = node.prevs.first {
                     let wValue = node.data.value()
                     let value = previous.totalValue + wValue + (
                         isHead
@@ -232,10 +235,12 @@ extension Kana2Kanji {
                     // valuesを更新する
                     node.values = node.prevs.map {$0.totalValue + wValue}
                 }
+                node.addPathScores(pathScorer, reading: pathScoreReading, indexMap: indexMap)
                 // 変換した文字数
                 let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                 // 文字数がcountと等しい場合登録する
                 if nextIndex.surfaceIndex == surfaceCount {
+                    let ends = node.endPathScores(pathScorer)
                     // Precompute matched/total lengths per prev for (prev + current word)
                     let mtPerPrev: [(matched: Int, total: Int)] = node.prevs.indices.map { idx in
                         self.computeMatchedAndTotalLength(prev: node.prevs[idx], currentWord: node.data.word, constraintBytes: constraintBytes)
@@ -259,7 +264,7 @@ extension Kana2Kanji {
                         }
                         let newnode: RegisteredNode = node.getRegisteredNode(
                             index,
-                            value: node.values[index],
+                            value: node.values[index] + (ends.map { index < $0.count ? PValue($0[index]) : 0 } ?? 0),
                             constraintState: mtPerPrev[index]
                         )
                         if N_best == 1 {

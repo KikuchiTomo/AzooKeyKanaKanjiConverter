@@ -1336,6 +1336,7 @@ public final class KanaKanjiConverter {
                 requestRichCandidates: zenzaiMode.requestRichCandidates,
                 personalizationMode: self.getZenzaiPersonalization(mode: zenzaiMode.personalizationMode),
                 versionDependentConfig: zenzaiMode.versionDependentMode,
+                pathScorer: pathScorer,
                 dicdataStoreState: self.dicdataStoreState
             )
             self.updateCurrentSessionState {
@@ -1438,7 +1439,7 @@ public final class KanaKanjiConverter {
         self.dicdataStoreState.updateIfRequired(options: options)
         let needTypoCorrection = self.isClassicTypoCorrectionEnabled(options)
 
-        guard let result = self.convertToLattice(inputData, N_best: options.N_best, zenzaiMode: options.zenzaiMode, needTypoCorrection: needTypoCorrection, mergesSameSurface: options.mergesSameSurfacePaths, pathScorer: options.zenzaiMode.enabled ? nil : options.pathScorer) else {
+        guard let result = self.convertToLattice(inputData, N_best: options.N_best, zenzaiMode: options.zenzaiMode, needTypoCorrection: needTypoCorrection, mergesSameSurface: options.mergesSameSurfacePaths, pathScorer: options.zenzaiMode.enabled && !options.scoresPathsWithZenzai ? nil : options.pathScorer) else {
             return ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
         }
         return self.processResult(inputData: inputData, result: result, options: options)
