@@ -23,7 +23,7 @@ public final class KanaKanjiConverter {
     }
 
     private let converter: Kana2Kanji
-    private struct ConversionSessionState {
+    fileprivate struct ConversionSessionState {
         var previousInputData: ComposingText?
         var lattice: Lattice = .init()
         var completedData: Candidate?
@@ -133,6 +133,32 @@ public final class KanaKanjiConverter {
             self.activeSessionID = previousSessionID
         }
         return try operation()
+    }
+
+    /// セッションの変換状態を写し取ったもの。`snapshotSession` で取り，`restoreSession` で戻す。
+    public struct SessionSnapshot: @unchecked Sendable {
+        fileprivate let state: ConversionSessionState
+        fileprivate init(state: ConversionSessionState) { self.state = state }
+    }
+
+    /// セッションの変換状態を写し取ります。
+    ///
+    /// 状態は値なので，写し取るのは軽い処理です(中の配列は書き換えるときまで共有されます)。
+    /// 途中でやめさせる(`inferenceInterruption`)かもしれない変換の前に取っておくと，やめたあとで `restoreSession` で
+    /// 変換の前の状態に戻し，続きの変換に使えます(`stopComposition` で捨てると，次の変換は一から始まります)。
+    public func snapshotSession(_ sessionID: ConversionSessionID) throws -> SessionSnapshot {
+        guard let state = self.sessions[sessionID] else {
+            throw ConversionSessionError.unknownSession(sessionID)
+        }
+        return SessionSnapshot(state: state)
+    }
+
+    /// セッションの変換状態を，写し取ったときの状態に戻します。
+    public func restoreSession(_ sessionID: ConversionSessionID, to snapshot: SessionSnapshot) throws {
+        guard self.sessions[sessionID] != nil else {
+            throw ConversionSessionError.unknownSession(sessionID)
+        }
+        self.sessions[sessionID] = snapshot.state
     }
 
     private func withScratchSession<T>(_ body: () -> T) -> T {
