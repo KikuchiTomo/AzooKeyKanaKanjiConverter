@@ -374,4 +374,27 @@ final class ZenzPromptBuilderTests: XCTestCase {
             2
         )
     }
+
+    func testUsableProcessorCountFollowsAffinityAndCgroupLimit() {
+        // 割り当ても上限も無ければ，動いている CPU の数
+        XCTAssertEqual(ZenzContext.limitedProcessorCount(activeProcessorCount: 8, affinityProcessorCount: nil, cgroupCPUMax: nil), 8)
+        XCTAssertEqual(ZenzContext.limitedProcessorCount(activeProcessorCount: 8, affinityProcessorCount: 8, cgroupCPUMax: "max 100000\n"), 8)
+        // 2 コアに割り当てられたコンテナ
+        XCTAssertEqual(ZenzContext.limitedProcessorCount(activeProcessorCount: 8, affinityProcessorCount: 2, cgroupCPUMax: "max 100000\n"), 2)
+        // 6 コアに割り当て，CPU 時間は 3 コアぶんまで
+        XCTAssertEqual(ZenzContext.limitedProcessorCount(activeProcessorCount: 8, affinityProcessorCount: 6, cgroupCPUMax: "300000 100000\n"), 3)
+        // 上限は切り上げ，1 を下回らない
+        XCTAssertEqual(ZenzContext.limitedProcessorCount(activeProcessorCount: 8, affinityProcessorCount: 8, cgroupCPUMax: "150000 100000"), 2)
+        XCTAssertEqual(ZenzContext.limitedProcessorCount(activeProcessorCount: 8, affinityProcessorCount: 8, cgroupCPUMax: "50000 100000"), 1)
+        // 読めない値は無いものとして扱う
+        XCTAssertEqual(ZenzContext.limitedProcessorCount(activeProcessorCount: 4, affinityProcessorCount: 0, cgroupCPUMax: "broken"), 4)
+    }
+
+    func testAllowedProcessorCountReadsCpusAllowedList() {
+        XCTAssertEqual(ZenzContext.allowedProcessorCount(procStatus: "Name:\tx\nCpus_allowed:\tc0\nCpus_allowed_list:\t6-7\nMems_allowed_list:\t0\n"), 2)
+        XCTAssertEqual(ZenzContext.allowedProcessorCount(procStatus: "Cpus_allowed_list:\t0-3,8,10-11\n"), 7)
+        XCTAssertEqual(ZenzContext.allowedProcessorCount(procStatus: "Cpus_allowed_list:\t5\n"), 1)
+        XCTAssertNil(ZenzContext.allowedProcessorCount(procStatus: "Name:\tx\n"))
+        XCTAssertNil(ZenzContext.allowedProcessorCount(procStatus: "Cpus_allowed_list:\tbroken\n"))
+    }
 }

@@ -40,12 +40,14 @@ struct Kana2Kanji {
                 $0 = .composite($0, range.count)
             }
         }
-        return Candidate(
+        var candidate = Candidate(
             text: text,
             value: value,
             composingCount: composingCount,
             lastMid: lastMid,
             data: data.data
         )
+        candidate.clauseConnectionValue = mmValue.value
+        return candidate
     }
 }

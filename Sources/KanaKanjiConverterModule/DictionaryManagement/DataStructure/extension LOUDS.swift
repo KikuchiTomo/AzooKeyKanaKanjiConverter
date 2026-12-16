@@ -189,15 +189,20 @@ extension LOUDS {
     }
 
     static func getDataForLoudstxt3(_ identifier: String, indices: [Int], cache: Data? = nil, dictionaryURL: URL) -> [DicdataElement] {
-        if let cache {
-            return Self.parseLoudstxt3Binary(binary: cache, indices: indices)
+        guard let binary = cache ?? Self.loudstxt3Data(identifier, dictionaryURL: dictionaryURL) else {
+            return []
         }
+        return Self.parseLoudstxt3Binary(binary: binary, indices: indices)
+    }
+
+    /// 本体の辞書の loudstxt3 のファイルの中身。無ければ nil
+    static func loudstxt3Data(_ identifier: String, dictionaryURL: URL) -> Data? {
         do {
             let url = dictionaryURL.appendingPathComponent("louds/\(identifier).loudstxt3", isDirectory: false)
-            return Self.parseLoudstxt3Binary(binary: try Data(contentsOf: url, options: [.mappedIfSafe]), indices: indices)
+            return try Data(contentsOf: url, options: [.mappedIfSafe])
         } catch {
             debug(#function, error)
-            return []
+            return nil
         }
     }
 

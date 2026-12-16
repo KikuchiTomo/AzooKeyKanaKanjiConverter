@@ -31,6 +31,8 @@ extension Kana2Kanji {
         counts: (deletedInput: Int, addedInput: Int, deletedSurface: Int, addedSurface: Int),
         previousResult: (inputData: ComposingText, lattice: Lattice),
         needTypoCorrection: Bool,
+        mergesSameSurface: Bool = false,
+        pathScorer: ConvertRequestOptions.PathScorer? = nil,
         dicdataStoreState: DicdataStoreState
     ) -> (result: LatticeNode, lattice: Lattice) {
         // (0)
@@ -42,6 +44,7 @@ extension Kana2Kanji {
 
         // (1)
         let indexMap = LatticeDualIndexMap(inputData)
+        let reading: [Character] = pathScorer?.wordScore == nil ? [] : Array(inputData.convertTarget)
         let latticeIndices = indexMap.indices(inputCount: inputCount, surfaceCount: surfaceCount)
         var lattice = previousResult.lattice.prefix(inputCount: commonInputCount, surfaceCount: commonSurfaceCount)
 
@@ -81,18 +84,20 @@ extension Kana2Kanji {
                 rawNodes: rawNodes
             )
             // (3)
+            var addedNodeGroups = NextNodeGroups(addedNodes, dicdataStore: self.dicdataStore)
             for nodeArray in lattice {
                 for node in nodeArray {
                     if node.prevs.isEmpty {
                         continue
                     }
-                    if self.dicdataStore.shouldBeRemoved(data: node.data) {
-                        continue
-                    }
                     // 変換した文字数
                     let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                     if nextIndex.surfaceIndex != surfaceCount {
-                        self.updateNextNodes(with: node, nextNodes: addedNodes[index: nextIndex], nBest: N_best)
+                        let nextNodes = addedNodeGroups.groups(at: nextIndex)
+                        if nextNodes.input.isEmpty && nextNodes.surface.isEmpty || node.shouldBeRemoved(self.dicdataStore) {
+                            continue
+                        }
+                        self.updateNextNodes(with: node, nextNodes: nextNodes, nBest: N_best, mergesSameSurface: mergesSameSurface)
                     }
                 }
             }
@@ -103,6 +108,7 @@ extension Kana2Kanji {
         // (3)
         // terminalNodesの各要素を結果ノードに接続する
         let result = LatticeNode.EOSNode
+        var terminalNodeGroups = NextNodeGroups(terminalNodes, dicdataStore: self.dicdataStore)
 
         for (i, nodes) in terminalNodes.enumerated() {
             for node in nodes {
@@ -110,7 +116,7 @@ extension Kana2Kanji {
                     continue
                 }
                 // この関数はこの時点で呼び出して、後のnode.registered.isEmptyで最終的に弾くのが良い。
-                if self.dicdataStore.shouldBeRemoved(data: node.data) {
+                if node.shouldBeRemoved(self.dicdataStore) {
                     continue
                 }
                 // 生起確率を取得する。
@@ -122,11 +128,12 @@ extension Kana2Kanji {
                     // valuesを更新する
                     node.values = node.prevs.map {$0.totalValue + wValue}
                 }
+                node.addPathScores(pathScorer, reading: reading, indexMap: indexMap)
                 let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                 if nextIndex.surfaceIndex == surfaceCount {
-                    self.updateResultNode(with: node, resultNode: result)
+                    self.updateResultNode(with: node, resultNode: result, pathScorer: pathScorer)
                 } else {
-                    self.updateNextNodes(with: node, nextNodes: terminalNodes[index: nextIndex], nBest: N_best)
+                    self.updateNextNodes(with: node, nextNodes: terminalNodeGroups.groups(at: nextIndex), nBest: N_best, mergesSameSurface: mergesSameSurface)
                 }
             }
         }

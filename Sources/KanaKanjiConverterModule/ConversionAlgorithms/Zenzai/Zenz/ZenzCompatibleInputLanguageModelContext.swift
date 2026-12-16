@@ -12,6 +12,10 @@ protocol ZenzCompatibleInputLanguageModelContext {
     func encodeRaw(_ text: String) -> [Int]
     func tokenToSingleCharacter(tokenID: Int) -> Character?
     func nextLogProbs(promptTokenIDs: [Int], emittedTokenIDs: [Int]) -> [Float]?
+    /// `emittedTokenIDBatch`の列ごとに、次tokenの対数確率分布をまとめて求める。値は1つずつ求めたときとまったく同じになる。求められなかった列はnil
+    func nextLogProbs(promptTokenIDs: [Int], emittedTokenIDBatch: [[Int]]) -> [[Float]?]
+    /// 1回の`nextLogProbs(promptTokenIDs:emittedTokenIDBatch:)`に渡す列の数の上限。1なら、まとめても速くならないか、値が変わりうるので、先回りして求めない
+    var maximumBatchCount: Int { get }
     var finiteHistoryCacheDescriptor: ZenzFiniteHistoryCacheDescriptor? { get }
 }
 
@@ -22,6 +26,12 @@ struct ZenzFiniteHistoryCacheDescriptor {
 
 extension ZenzCompatibleInputLanguageModelContext {
     var finiteHistoryCacheDescriptor: ZenzFiniteHistoryCacheDescriptor? { nil }
+
+    var maximumBatchCount: Int { 1 }
+
+    func nextLogProbs(promptTokenIDs: [Int], emittedTokenIDBatch: [[Int]]) -> [[Float]?] {
+        emittedTokenIDBatch.map { self.nextLogProbs(promptTokenIDs: promptTokenIDs, emittedTokenIDs: $0) }
+    }
 }
 
 struct NGramContext: ZenzCompatibleInputLanguageModelContext {
@@ -103,6 +113,33 @@ extension ZenzContext: ZenzCompatibleInputLanguageModelContext {
     }
 
     func nextLogProbs(promptTokenIDs: [Int], emittedTokenIDs: [Int]) -> [Float]? {
+        if self.maximumBatchCount > 1 {
+            return self.nextLogProbs(promptTokenIDs: promptTokenIDs, emittedTokenIDBatch: [emittedTokenIDs])[0]
+        }
+        return self.sequentialNextLogProbs(promptTokenIDs: promptTokenIDs, emittedTokenIDs: emittedTokenIDs)
+    }
+
+    var maximumBatchCount: Int {
+        #if canImport(Darwin)
+        // GPU(Metal)の行列の積は，1 回に評価するトークンの数で計算の経路が変わり，値の最後の桁が変わりうる。まとめない
+        1
+        #else
+        // CPU の推論は，まとめても 1 つずつ評価したときと同じ値になる(ZenzSequenceTree)
+        8
+        #endif
+    }
+
+    func nextLogProbs(promptTokenIDs: [Int], emittedTokenIDBatch: [[Int]]) -> [[Float]?] {
+        guard self.maximumBatchCount > 1 else {
+            return emittedTokenIDBatch.map { self.sequentialNextLogProbs(promptTokenIDs: promptTokenIDs, emittedTokenIDs: $0) }
+        }
+        return self.branchingLogits(promptTokens: promptTokenIDs, paths: emittedTokenIDBatch.map { promptTokenIDs + $0 }) { logits in
+            self.logProbabilities(of: logits)
+        } ?? emittedTokenIDBatch.map { self.sequentialNextLogProbs(promptTokenIDs: promptTokenIDs, emittedTokenIDs: $0) }
+    }
+
+    /// 1 本の系列(入力予測の系列)を使い回して求める
+    private func sequentialNextLogProbs(promptTokenIDs: [Int], emittedTokenIDs: [Int]) -> [Float]? {
         let fullTokenIDs = (promptTokenIDs + emittedTokenIDs).map { llama_token($0) }
         guard !fullTokenIDs.isEmpty else {
             return nil
@@ -111,6 +148,10 @@ extension ZenzContext: ZenzCompatibleInputLanguageModelContext {
         guard let logits = self.inputPredictionLogits(tokens: fullTokenIDs, startOffset: startOffset) else {
             return nil
         }
+        return self.logProbabilities(of: logits)
+    }
+
+    private func logProbabilities(of logits: UnsafeMutablePointer<Float>) -> [Float] {
         var logitValues: [Float] = Array(repeating: 0, count: self.vocabSize)
         var maxLogit: Float = -.infinity
         for index in logitValues.indices {

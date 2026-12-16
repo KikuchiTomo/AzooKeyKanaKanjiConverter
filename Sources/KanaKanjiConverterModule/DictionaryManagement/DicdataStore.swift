@@ -24,6 +24,16 @@ public final class DicdataStore {
     private var loudstxts: [String: Data] = [:]
     private var importedLoudses: Set<String> = []
     private var charsID: [Character: UInt8] = [:]
+    /// 辞書のファイル(loudstxt3)から読んだ語を、ファイルとノードの番号ごとに覚えておくときの、語の数の上限。0なら覚えない。
+    /// 似た読みを何百回も続けて変換するとき(打ち間違いの訂正の候補の絞り込み)に、同じ語を毎回ファイルから読み直さないために使う
+    var maximumCachedWordCount = 0 {
+        didSet {
+            self.cachedNodes = [:]
+            self.cachedWordCount = 0
+        }
+    }
+    private var cachedNodes: [String: [Int: [DicdataElement]]] = [:]
+    private var cachedWordCount = 0
 
     /// 辞書のエントリの最大長さ
     ///  - TODO: make this value as an option
@@ -320,6 +330,8 @@ public final class DicdataStore {
             generator.register(typoCorrectionGenerator)
         }
         var targetLOUDS: [String: LOUDS.MovingTowardPrefixSearchHelper] = [:]
+        // 辞書を引いた順。Dictionaryの並びは実行ごとに変わるので、結果はこの順に取り出す
+        var targetLOUDSKeys: [String] = []
         var stringToInfo: [([Character], (endIndex: Lattice.LatticeIndex, penalty: PValue))] = []
         // 動的辞書（一時学習データ、動的ユーザ辞書）から取り出されたデータ
         var dynamicDicdata: [Int: [DicdataElement]] = [:]
@@ -340,6 +352,7 @@ public final class DicdataStore {
                 withMutableValue(&targetLOUDS[key]) { helper in
                     if helper == nil, let louds = self.loadLOUDS(query: key, state: state) {
                         helper = LOUDS.MovingTowardPrefixSearchHelper(louds: louds)
+                        targetLOUDSKeys.append(key)
                     }
                     guard helper != nil else {
                         return
@@ -370,8 +383,12 @@ public final class DicdataStore {
             if !state.dynamicUserDictionary.isEmpty {
                 // 動的ユーザ辞書にデータがある場合、この位置で処理する
                 let katakanaString = String(characters).toKatakana()
-                let dynamicUserDictResult = self.getMatchDynamicUserDict(katakanaString, state: state)
+                let dynamicUserDictResult = state.dynamicUserDictionaryEntries(ruby: katakanaString)
                 updated = updated || !dynamicUserDictResult.isEmpty
+                // 本体の辞書に続きがなくても、動的ユーザ辞書の語の読みの途中であれば探索を打ち切らない
+                if state.isDynamicUserDictionaryRubyPrefix(katakanaString) {
+                    availableMaxIndex = max(availableMaxIndex, characters.endIndex - 1)
+                }
                 for data in dynamicUserDictResult {
                     let depth = characters.endIndex
                     if info.penalty.isZero {
@@ -413,11 +430,12 @@ public final class DicdataStore {
                     }
                 }
             ),
-            targetLOUDS.map {
-                ($0.key, $0.value.indicesInDepth(depth: minCount - 1 ..< .max))
+            targetLOUDSKeys.compactMap { key in
+                targetLOUDS[key].map { (key, $0.indicesInDepth(depth: minCount - 1 ..< .max)) }
             },
-            dynamicDicdata.flatMap {
-                minCount < $0.key + 1 ? $0.value : []
+            // 読みの短い順に並べる（Dictionaryの並びのままだと、実行ごとに順番が変わる）
+            dynamicDicdata.keys.sorted().flatMap { depth in
+                minCount < depth + 1 ? dynamicDicdata[depth, default: []] : []
             }
         )
     }
@@ -440,10 +458,12 @@ public final class DicdataStore {
 
     package func getDicdataFromLoudstxt3(identifier: String, indices: some Sequence<Int>, state: DicdataStoreState) -> [DicdataElement] {
         // Group indices by shard
-        let dict = [Int: [Int]].init(grouping: indices, by: { $0 >> DictionaryBuilder.shardShift })
+        // シャードの番号の順に読む。Dictionaryの並びは実行ごとに変わり、そのまま読むと辞書データの順番が実行ごとに変わる。
+        // 値が同じ候補の順番と、読みの長さだけが違う同じ表記の語のどちらが残るか（getUniqueCandidate）は、この順番で決まる
+        let shards = [Int: [Int]].init(grouping: indices, by: { $0 >> DictionaryBuilder.shardShift }).sorted { $0.key < $1.key }
         var data: [DicdataElement] = []
         if identifier == "user", let userDictionaryURL = state.userDictionaryURL {
-            for (key, value) in dict {
+            for (key, value) in shards {
                 let fileID = "\(identifier)\(key)"
                 data.append(contentsOf: LOUDS.getUserDictionaryDataForLoudstxt3(
                     fileID,
@@ -457,7 +477,7 @@ public final class DicdataStore {
             }
         }
         if identifier == "user_shortcuts", let userDictionaryURL = state.userDictionaryURL {
-            for (key, value) in dict {
+            for (key, value) in shards {
                 let fileID = "\(identifier)\(key)"
                 data.append(contentsOf: LOUDS.getUserShortcutsDataForLoudstxt3(
                     fileID,
@@ -471,7 +491,7 @@ public final class DicdataStore {
             }
         }
         if identifier == "memory", let memoryURL = state.memoryURL {
-            for (key, value) in dict {
+            for (key, value) in shards {
                 let fileID = "\(identifier)\(key)"
                 data.append(contentsOf: LOUDS.getMemoryDataForLoudstxt3(
                     fileID,
@@ -484,18 +504,47 @@ public final class DicdataStore {
                 $0.metadata = .isLearned
             }
         }
-        for (key, value) in dict {
+        for (key, value) in shards {
             // Default dictionary shards are stored under escaped identifiers with concatenated shard suffix
             let escaped = DictionaryBuilder.escapedIdentifier(identifier)
             let fileID = "\(escaped)\(key)"
+            let localIndices = value.map { $0 & DictionaryBuilder.localMask }
+            // ユーザ辞書と学習は実行中に更新されるので覚えない(ここで読むのは、本体の辞書と同じ場所にある同名のファイル)
+            if self.maximumCachedWordCount > 0, identifier != "user", identifier != "user_shortcuts", identifier != "memory" {
+                self.appendCachedDicdata(fileID: fileID, indices: localIndices, to: &data)
+                continue
+            }
             data.append(contentsOf: LOUDS.getDataForLoudstxt3(
                 fileID,
-                indices: value.map { $0 & DictionaryBuilder.localMask },
+                indices: localIndices,
                 cache: self.loudstxts[fileID],
                 dictionaryURL: self.dictionaryURL
             ))
         }
         return data
+    }
+
+    /// 辞書のファイルから indices のノードの語を、ファイルからまとめて読んだときと同じ順番で data に足す。覚えていないノードだけをファイルから読む
+    private func appendCachedDicdata(fileID: String, indices: [Int], to data: inout [DicdataElement]) {
+        let missing = indices.filter { self.cachedNodes[fileID]?[$0] == nil }
+        if !missing.isEmpty {
+            if self.cachedWordCount >= self.maximumCachedWordCount {
+                self.cachedNodes = [:]
+                self.cachedWordCount = 0
+            }
+            let binary = self.loudstxts[fileID] ?? LOUDS.loudstxt3Data(fileID, dictionaryURL: self.dictionaryURL)
+            for index in indices where self.cachedNodes[fileID]?[index] == nil {
+                let words = binary.map { LOUDS.parseLoudstxt3Binary(binary: $0, indices: [index]) } ?? []
+                self.cachedNodes[fileID, default: [:]][index] = words
+                self.cachedWordCount += max(words.count, 1)
+            }
+        }
+        guard let nodes = self.cachedNodes[fileID] else {
+            return
+        }
+        for index in indices {
+            data.append(contentsOf: nodes[index] ?? [])
+        }
     }
 
     /// 辞書データを取得する
@@ -677,20 +726,20 @@ public final class DicdataStore {
         }
 
         result.append(
-            contentsOf: self.getDicdataFromLoudstxt3(identifier: first, indices: Set(prefixIndices), state: state)
+            contentsOf: self.getDicdataFromLoudstxt3(identifier: first, indices: Set(prefixIndices).sorted(), state: state)
                 .filter { Self.predictionUsable[$0.rcid] }
         )
         var userDictIndices = self.startingFromPrefixSearch(query: "user", charIDs: charIDs, maxCount: maxCount, state: state)
         if includeExactMatch, userDictIndices.count < maxCount {
             userDictIndices.append(contentsOf: self.perfectMatchingSearch(query: "user", charIDs: charIDs, state: state))
         }
-        result.append(contentsOf: self.getDicdataFromLoudstxt3(identifier: "user", indices: Set(consume userDictIndices), state: state))
+        result.append(contentsOf: self.getDicdataFromLoudstxt3(identifier: "user", indices: Set(consume userDictIndices).sorted(), state: state))
         if state.learningMemoryManager.enabled {
             var memoryDictIndices = self.startingFromPrefixSearch(query: "memory", charIDs: charIDs, maxCount: maxCount, state: state)
             if includeExactMatch, memoryDictIndices.count < maxCount {
                 memoryDictIndices.append(contentsOf: self.perfectMatchingSearch(query: "memory", charIDs: charIDs, state: state))
             }
-            result.append(contentsOf: self.getDicdataFromLoudstxt3(identifier: "memory", indices: Set(consume memoryDictIndices), state: state))
+            result.append(contentsOf: self.getDicdataFromLoudstxt3(identifier: "memory", indices: Set(consume memoryDictIndices).sorted(), state: state))
             result.append(contentsOf: state.learningMemoryManager.temporaryPrefixMatch(charIDs: charIDs))
         }
         return result
@@ -911,7 +960,7 @@ public final class DicdataStore {
 
     /// 動的ユーザ辞書からrubyに等しい語を返す。
     func getMatchDynamicUserDict(_ ruby: some StringProtocol, state: DicdataStoreState) -> [DicdataElement] {
-        state.dynamicUserDictionary.filter {$0.ruby == ruby}
+        state.dynamicUserDictionaryEntries(ruby: String(ruby))
     }
 
     /// 動的ユーザ辞書からrubyに先頭一致する語を返す。

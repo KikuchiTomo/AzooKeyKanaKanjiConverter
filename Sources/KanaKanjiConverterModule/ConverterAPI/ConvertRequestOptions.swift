@@ -9,6 +9,104 @@
 public import Foundation
 
 public struct ConvertRequestOptions: Sendable {
+    /// 文全体の候補の文字列に，外の言語モデルの点数(対数．高いほどよい)を付ける．nil なら使わない．
+    /// Zenzai を使わない変換で，辞書のコストの上位 candidateRescoreCount 件にこの点数を足して並べ直す
+    public var candidateRescorer: (@Sendable ([String]) -> [Float])?
+    public var candidateRescoreCount: Int = 64
+    /// candidateRescorer と同じ所で，文字列の代わりに候補そのもの(語の並び data，点 value，文節のつながりの点 clauseConnectionValue)と
+    /// 読み(変換する文字列の全体)を渡し，候補に足す点を同じ順に受け取る．渡したときは candidateRescorer の代わりに使う
+    public var candidateDetailRescorer: (@Sendable (_ candidates: [Candidate], _ reading: String) -> [Float])?
+    /// candidateRescorer の点を足して 1 番目になる候補が辞書の 1 語だけのとき，その点の代わりに，辞書の値にこの点(対数．高いほどよい)を足して選び直す．nil なら使わない．
+    /// 1 語だけの入力には前後の語が無い．文字の並びの点は「その文字で始まる文」の出やすさなので，送り仮名の無い語(「作」)が送り仮名のある語(「作る」)より必ず高くなる．
+    /// そこで，1 語の候補どうしは辞書の値を重く見て比べる．Zenzai を使わない変換にだけ効く．
+    /// 経路の点(pathScorer)を足した変換では，singleWordDetector を渡したときだけ働く
+    public var singleWordRescorer: (@Sendable ([String]) -> [Float])?
+    /// 経路の点(pathScorer)を足した変換で，1 語だけの入力かどうかを決めるのに使う点(経路の点を足さない変換のときの candidateRescorer と同じもの)．
+    /// 候補に 1 語のものがあるとき，経路の点なしで求め直した候補にこの点を足し，1 番目が辞書の 1 語なら，singleWordRescorer で選び直した候補を返す
+    /// (経路の点を足さない変換と同じ結果になる)．nil なら，経路の点を足した変換では 1 語だけの入力を特別に扱わない
+    public var singleWordDetector: (@Sendable ([String]) -> [Float])?
+    /// ラティスの N-best で，同じ表記になる経路(語の区切りや品詞だけが違う経路)を点の高い 1 本にまとめる．
+    /// N_best を増やさずに，文全体の候補の種類が増える．Zenzai を使わない変換にだけ効く
+    public var mergesSameSurfacePaths: Bool = false
+    /// ラティスの探索の中で，経路の表記(文字の並び)に外の言語モデルの点を足す．nil なら使わない．Zenzai を使わない変換にだけ効く．
+    /// 同じセッションの中では同じ設定で呼ぶこと(前の変換のラティスを使い回すので，途中で変えると点が混ざる)
+    public var pathScorer: PathScorer?
+
+    public struct PathScorer: Sendable {
+        /// 経路(histories)のそれぞれに語(word)を足したときの点(対数．高いほどよい)を，同じ順に返す．文末では word に nil を渡す
+        public var score: @Sendable (_ histories: [PathHistory], _ word: String?) -> [Float]
+
+        /// 読み(reading．変換する文字列の全体)の range の位置にある語(word)の点(対数．高いほどよい)．経路には依らない．nil なら足さない．
+        /// 前の変換のラティスを使い回すとき，変わらなかった部分のノードの点は計算し直さない(後ろの読みが変わっても前の点のまま)
+        public var wordScore: (@Sendable (_ word: String, _ reading: [Character], _ range: Range<Int>, _ lcid: Int) -> Float)?
+
+        public init(
+            score: @escaping @Sendable (_ histories: [PathHistory], _ word: String?) -> [Float],
+            wordScore: (@Sendable (_ word: String, _ reading: [Character], _ range: Range<Int>, _ lcid: Int) -> Float)? = nil
+        ) {
+            self.score = score
+            self.wordScore = wordScore
+        }
+    }
+
+    /// 経路の表記の終わりの文字(capacity 字まで)を，2 つの整数に詰めたもの．文字ごとに 21 ビット(値 + 1．0 は空き)
+    public struct PathHistory: Hashable, Sendable {
+        public static let capacity = 6
+        private static let slotBits: UInt64 = 21
+        private static let slotMask: UInt64 = (1 << 21) - 1
+        private static let wordMask: UInt64 = (1 << 63) - 1
+        /// 古い方の 3 字と，新しい方の 3 字
+        public private(set) var older: UInt64 = 0
+        public private(set) var newer: UInt64 = 0
+
+        public init() {}
+
+        public mutating func append(_ scalar: Unicode.Scalar) {
+            older = ((older << Self.slotBits) | (newer >> (Self.slotBits * 2))) & Self.wordMask
+            newer = ((newer << Self.slotBits) | UInt64(scalar.value + 1)) & Self.wordMask
+        }
+
+        public func appending(_ word: String) -> PathHistory {
+            var result = self
+            for scalar in word.unicodeScalars {
+                result.append(scalar)
+            }
+            return result
+        }
+
+        /// 新しい方から index 番目(0 が最後の文字)．空きなら nil
+        public func scalar(fromEnd index: Int) -> Unicode.Scalar? {
+            guard index >= 0, index < Self.capacity else {
+                return nil
+            }
+            let half = Self.capacity / 2
+            let value = index < half ? (newer >> (Self.slotBits * UInt64(index))) & Self.slotMask : (older >> (Self.slotBits * UInt64(index - half))) & Self.slotMask
+            return value == 0 ? nil : Unicode.Scalar(UInt32(value - 1))
+        }
+
+        /// 入っている文字の数．capacity より少なければ，経路の表記の全部が入っている
+        public var count: Int {
+            var result = 0
+            while result < Self.capacity, scalar(fromEnd: result) != nil {
+                result += 1
+            }
+            return result
+        }
+
+        /// 終わりの limit 字まで(古い順)
+        public func suffix(_ limit: Int) -> [Unicode.Scalar] {
+            var result: [Unicode.Scalar] = []
+            var index = min(limit, Self.capacity) - 1
+            while index >= 0 {
+                if let scalar = scalar(fromEnd: index) {
+                    result.append(scalar)
+                }
+                index -= 1
+            }
+            return result
+        }
+    }
+
     public enum PredictionMode: Sendable, Equatable {
         case autoMix
         case manualMix

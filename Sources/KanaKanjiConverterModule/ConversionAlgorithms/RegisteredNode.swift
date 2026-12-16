@@ -9,95 +9,101 @@ final class RegisteredNodePayload {
 
     let data: DicdataElement
     let range: Lattice.LatticeRange
+    /// 読みの文字数
+    private(set) lazy var rubyCount = self.data.ruby.count
+    /// 語のすべての文字が`isPlain`か
+    private(set) lazy var isPlainWord = self.data.word.unicodeScalars.allSatisfy(RegisteredNodePayload.isPlain)
 }
 
-/// `indirect enum`を用いて再帰的なノード構造を実現する。
-/// 辞書データと入力範囲は、同じLatticeNodeから派生したN-best経路間で共有する。
-indirect enum RegisteredNode {
-    case node(
+/// 始点からあるノードまでの経路のうち，次にどのノードへつながるかに依らない部分。
+/// 同じ経路を複数の後続ノードに登録するとき，1つのインスタンスを共有する。
+final class RegisteredPath {
+    let payload: RegisteredNodePayload
+    let prev: RegisteredNode?
+    let candidateUTF8Count: UInt16
+    let constraintMatchedUTF8Count: UInt16
+    let surfaceHash: UInt64
+    let history: ConvertRequestOptions.PathHistory
+    /// `summary(_:)`で求めたもの
+    var cachedSummary: PathSummary?
+
+    init(
         payload: RegisteredNodePayload,
         prev: RegisteredNode?,
-        totalValue: PValue,
-        candidateUTF8Count: UInt16,
-        constraintMatchedUTF8Count: UInt16
-    )
+        constraintState: (matched: Int, total: Int)? = nil,
+        history: ConvertRequestOptions.PathHistory? = nil
+    ) {
+        let word = payload.data.word
+        self.payload = payload
+        self.prev = prev
+        self.candidateUTF8Count = UInt16(clamping: constraintState?.total ?? ((prev.map { Int($0.candidateUTF8Count) } ?? 0) + word.utf8.count))
+        self.constraintMatchedUTF8Count = UInt16(clamping: constraintState?.matched ?? 0)
+        self.surfaceHash = RegisteredNode.surfaceHash(prev?.surfaceHash ?? RegisteredNode.emptySurfaceHash, appending: word)
+        self.history = history ?? (prev?.history ?? .init()).appending(word)
+    }
+}
+
+/// 経路と，後続ノードにつないだときの値の組。再帰的なノード構造は`RegisteredPath`が持つ。
+/// 値と表記のハッシュはN-bestの計算で何度も読むので，参照をたどらずに読めるように直接持つ。
+struct RegisteredNode {
+    let path: RegisteredPath
+    /// 始点からこのノードまでのコスト
+    let totalValue: PValue
+    /// 始点からこのノードまでの表記のハッシュ。語の区切りが違っても，同じ表記なら同じ値になる
+    let surfaceHash: UInt64
+
+    init(path: RegisteredPath, totalValue: PValue) {
+        self.path = path
+        self.totalValue = totalValue
+        self.surfaceHash = path.surfaceHash
+    }
+
+    init(data: DicdataElement, registered: RegisteredNode?, totalValue: PValue, range: Lattice.LatticeRange, history: ConvertRequestOptions.PathHistory? = nil) {
+        self.init(path: RegisteredPath(payload: RegisteredNodePayload(data: data, range: range), prev: registered, history: history), totalValue: totalValue)
+    }
+
+    /// 表記のハッシュの始めの値(FNV-1a)
+    static let emptySurfaceHash: UInt64 = 0xcbf2_9ce4_8422_2325
+
+    /// 表記のハッシュに，続く語の文字を順に混ぜる
+    static func surfaceHash(_ previous: UInt64, appending word: String) -> UInt64 {
+        var hash = previous
+        for byte in word.utf8 {
+            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+        }
+        return hash
+    }
+
+    /// 始点からこのノードまでの表記の，終わりの文字
+    var history: ConvertRequestOptions.PathHistory {
+        self.path.history
+    }
 
     /// このノードが保持する辞書データ
     var data: DicdataElement {
         _read {
-            switch self {
-            case .node(let payload, _, _, _, _):
-                yield payload.data
-            }
+            yield self.path.payload.data
         }
     }
 
     /// 1つ前のノードのデータ
     var prev: RegisteredNode? {
         _read {
-            switch self {
-            case .node(_, let prev, _, _, _):
-                yield prev
-            }
-        }
-    }
-
-    /// 始点からこのノードまでのコスト
-    var totalValue: PValue {
-        switch self {
-        case .node(_, _, let totalValue, _, _):
-            return totalValue
+            yield self.path.prev
         }
     }
 
     var candidateUTF8Count: UInt16 {
-        switch self {
-        case .node(_, _, _, let candidateUTF8Count, _):
-            return candidateUTF8Count
-        }
+        self.path.candidateUTF8Count
     }
 
     var constraintMatchedUTF8Count: UInt16 {
-        switch self {
-        case .node(_, _, _, _, let constraintMatchedUTF8Count):
-            return constraintMatchedUTF8Count
-        }
+        self.path.constraintMatchedUTF8Count
     }
 
     /// `composingText`の`input`で対応する範囲
     var range: Lattice.LatticeRange {
-        switch self {
-        case .node(let payload, _, _, _, _):
-            return payload.range
-        }
-    }
-
-    init(data: DicdataElement, registered: RegisteredNode?, totalValue: PValue, range: Lattice.LatticeRange) {
-        let candidateUTF8Count = (registered.map { Int($0.candidateUTF8Count) } ?? 0) + data.word.utf8.count
-        self = .node(
-            payload: RegisteredNodePayload(data: data, range: range),
-            prev: registered,
-            totalValue: totalValue,
-            candidateUTF8Count: UInt16(clamping: candidateUTF8Count),
-            constraintMatchedUTF8Count: 0
-        )
-    }
-
-    init(
-        payload: RegisteredNodePayload,
-        registered: RegisteredNode?,
-        totalValue: PValue,
-        constraintState: (matched: Int, total: Int)? = nil
-    ) {
-        let candidateUTF8Count = constraintState?.total
-            ?? ((registered.map { Int($0.candidateUTF8Count) } ?? 0) + payload.data.word.utf8.count)
-        self = .node(
-            payload: payload,
-            prev: registered,
-            totalValue: totalValue,
-            candidateUTF8Count: UInt16(clamping: candidateUTF8Count),
-            constraintMatchedUTF8Count: UInt16(clamping: constraintState?.matched ?? 0)
-        )
+        self.path.payload.range
     }
 
     /// 始点ノードを生成する関数
@@ -113,7 +119,9 @@ indirect enum RegisteredNode {
             data: DicdataElement(word: "", ruby: "", lcid: CIDData.BOS.cid, rcid: candidate.data.last?.rcid ?? CIDData.BOS.cid, mid: candidate.lastMid, value: 0),
             registered: nil,
             totalValue: 0,
-            range: .zero
+            range: .zero,
+            // 確定した部分の表記を，続きの経路の履歴にする(pathScorer に，確定した文字に続く並びとして渡る)
+            history: ConvertRequestOptions.PathHistory().appending(candidate.text)
         )
     }
 }

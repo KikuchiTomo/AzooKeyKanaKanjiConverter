@@ -33,7 +33,7 @@ private final class SharedZenzCache: @unchecked Sendable {
 package final class Zenz {
     package var resourceURL: URL
     private var zenzContext: ZenzContext?
-    private let inferenceLock = NSLock()
+    private let turns = ZenzInferenceTurns()
 
     package static func shared(resourceURL: URL) throws -> Zenz {
         try SharedZenzCache.shared.zenz(resourceURL: resourceURL)
@@ -74,9 +74,17 @@ package final class Zenz {
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         memoizationCache: ZenzaiMemoizationCache
     ) -> CandidateEvaluationResult {
-        self.inferenceLock.withLock {
+        self.turns.withTurn {
             guard let zenzContext else {
                 return .error
+            }
+            zenzContext.interruptionSlot.set(memoizationCache.interruption)
+            defer {
+                zenzContext.interruptionSlot.set(nil)
+                // 途中でやめた評価を，次の評価の続きとして使わない
+                if memoizationCache.interruption?.wasInterrupted == true {
+                    zenzContext.setPreviousEvaluationPrompt("")
+                }
             }
             for candidate in candidates {
                 return ZenzCandidateEvaluator.evaluate(
@@ -95,6 +103,33 @@ package final class Zenz {
         }
     }
 
+    /// 読みと文脈のもとで，与えた表記ごとの log P(表記 | 読み, 文脈) を，検証木で 1 回の推論にまとめて求める。
+    /// 木に入りきらなかった表記と，推論に失敗したときは nil
+    func scoreCandidates(
+        convertTarget: String,
+        texts: [String],
+        versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
+        maximumTreeTokens: Int,
+        maximumCandidates: Int,
+        interruption: InferenceInterruption? = nil
+    ) -> (scores: [Float?], evaluatedTokens: Int, decodedPromptTokens: Int) {
+        self.turns.withTurn {
+            guard let zenzContext else {
+                return (texts.map { _ in nil }, 0, 0)
+            }
+            zenzContext.interruptionSlot.set(interruption)
+            defer { zenzContext.interruptionSlot.set(nil) }
+            return ZenzCandidateEvaluator.scoreCandidates(
+                context: zenzContext,
+                input: convertTarget.toKatakana(),
+                texts: texts,
+                versionDependentConfig: versionDependentConfig,
+                maximumTreeTokens: maximumTreeTokens,
+                maximumCandidates: maximumCandidates
+            )
+        }
+    }
+
     func predictNextInputText(
         leftSideContext: String,
         composingText: String,
@@ -104,7 +139,7 @@ package final class Zenz {
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         possibleNexts: [String] = []
     ) -> String {
-        self.inferenceLock.withLock {
+        self.turns.withTurn {
             guard let zenzContext else {
                 return ""
             }
@@ -122,7 +157,7 @@ package final class Zenz {
     }
 
     package func pureGreedyDecoding(pureInput: String, maxCount: Int = .max) -> String {
-        self.inferenceLock.withLock {
+        self.turns.withTurn {
             guard let zenzContext else {
                 return ""
             }
@@ -134,14 +169,37 @@ package final class Zenz {
         }
     }
 
+    func scoreTypoInputs(
+        leftSideContext: String,
+        inputs: [ComposingText],
+        inputStyle: InputStyle,
+        cache: ZenzaiTypoGenerationCache,
+        shouldStop: () -> Bool
+    ) -> [Float?] {
+        self.turns.withYieldingTurn(shouldStop: shouldStop) { shouldStop in
+            guard let zenzContext else {
+                return inputs.map { _ in nil }
+            }
+            return ZenzaiTypoCandidateGenerator.scoreInputs(
+                context: zenzContext,
+                leftSideContext: leftSideContext,
+                inputs: inputs,
+                inputStyle: inputStyle,
+                cache: cache,
+                shouldStop: shouldStop
+            )
+        }
+    }
+
     func generateTypoCandidates(
         leftSideContext: String,
         composingText: ComposingText,
         inputStyle: InputStyle,
         experimentalConfig: ExperimentalTypoCorrectionConfig,
-        cache: ZenzaiTypoGenerationCache
+        cache: ZenzaiTypoGenerationCache,
+        shouldStop: () -> Bool
     ) -> [ZenzaiTypoCandidate] {
-        self.inferenceLock.withLock {
+        self.turns.withYieldingTurn(shouldStop: shouldStop) { shouldStop in
             guard let zenzContext else {
                 return []
             }
@@ -151,8 +209,75 @@ package final class Zenz {
                 composingText: composingText,
                 inputStyle: inputStyle,
                 experimentalConfig: experimentalConfig,
-                cache: cache
+                cache: cache,
+                shouldStop: shouldStop
             )
         }
+    }
+}
+
+/// 1 つの native context を使う順番。
+///
+/// 打ち間違いの訂正の探索は長い(1 回で数秒になることがある)ので，変換や候補の採点が待っていたら，探索の区切りで順番を譲り，済んだら続ける。
+final class ZenzInferenceTurns: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var isHeld = false
+    /// 順番を待っている，待たせたくない呼び出しの数
+    private var waitingCount = 0
+
+    /// 変換や採点の推論。譲れる推論が動いていれば，譲ってもらう
+    func withTurn<T>(_ body: () -> T) -> T {
+        self.condition.lock()
+        self.waitingCount += 1
+        while self.isHeld {
+            self.condition.wait()
+        }
+        self.waitingCount -= 1
+        self.isHeld = true
+        self.condition.unlock()
+        defer { self.release() }
+        return body()
+    }
+
+    /// 譲れる推論。body が区切りごとに shouldStop を呼ぶので，そのとき待っている呼び出しがあれば，順番を譲り，戻ってきたら続ける。
+    /// context は呼び出しのたびに token prefix を照合するので，あいだにほかの推論が入っても，続きの結果は変わらない
+    func withYieldingTurn<T>(shouldStop: () -> Bool, _ body: (_ shouldStop: () -> Bool) -> T) -> T {
+        self.takeYieldingTurn()
+        defer { self.release() }
+        return withoutActuallyEscaping(shouldStop) { isCancelled in
+            body {
+                if isCancelled() {
+                    return true
+                }
+                if self.hasWaiting {
+                    self.release()
+                    self.takeYieldingTurn()
+                }
+                return isCancelled()
+            }
+        }
+    }
+
+    /// 待たせたくない呼び出しがすべて済んでから，順番を取る
+    private func takeYieldingTurn() {
+        self.condition.lock()
+        while self.isHeld || self.waitingCount > 0 {
+            self.condition.wait()
+        }
+        self.isHeld = true
+        self.condition.unlock()
+    }
+
+    private var hasWaiting: Bool {
+        self.condition.lock()
+        defer { self.condition.unlock() }
+        return self.waitingCount > 0
+    }
+
+    private func release() {
+        self.condition.lock()
+        self.isHeld = false
+        self.condition.broadcast()
+        self.condition.unlock()
     }
 }

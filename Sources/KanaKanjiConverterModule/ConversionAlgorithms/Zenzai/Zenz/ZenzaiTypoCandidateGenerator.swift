@@ -179,13 +179,34 @@ private struct ZenzaiTypoIncrementalCheckpoint {
     var completedStepCount: Int
 }
 
-/// セッション跨ぎで typo 探索のLM補助キャッシュを保持するコンテナ。
+/// 1つのプロンプト(左文脈)に対する LM の状態の木と増分 checkpoint。
+private final class ZenzaiTypoPromptState {
+    init(promptTokenIDs: [Int]) {
+        self.promptTokenIDs = promptTokenIDs
+    }
+
+    let promptTokenIDs: [Int]
+    var lmRootState = ZenzaiTypoLMState(emittedTokenIDs: [])
+    var lmCachedDistributionCount = 0
+    /// 新しいものほど後ろ。入力の並びごとに1つ
+    var incrementalCheckpoints: [ZenzaiTypoIncrementalCheckpoint] = []
+}
+
+/// typo 探索のLM補助キャッシュを保持するコンテナ。
+///
+/// 中身はすべて入力・プロンプト・モデルから決まる純粋なメモ化なので、composition の終了(`stopComposition`)では捨てず、
+/// Converter の寿命に紐づける。左文脈を付けた探索と付けない採点を交互に行っても作り直さないよう、プロンプトごとに持つ。
 final class ZenzaiTypoGenerationCache {
-    fileprivate var prompt: String = ""
-    fileprivate var promptTokenIDs: [Int] = []
+    /// 同時に保持するプロンプトの数(左文脈を付けた探索と、付けない採点)
+    static let maxPromptStateCount = 2
+    /// 1つのプロンプトで保持する次トークン分布の数の上限。超えたら次の探索の前に状態の木を作り直す(メモリを増やし続けない)。
+    /// 分布1つは語彙の数の Float(zenz-v3 の 6000 語で 24KB)なので、2048 で 1 プロンプトあたり約 50MB
+    static let maxCachedDistributionCountPerPrompt = 2_048
+    /// 1つのプロンプトで保持する増分 checkpoint の数(打ったまま・綴り直し・重なりを1回にした並びなどを並行して探すため)
+    static let maxIncrementalCheckpointCount = 8
+
+    fileprivate private(set) var prompt: String = ""
     fileprivate var vocabSize: Int = 0
-    fileprivate var lmRootState = ZenzaiTypoLMState(emittedTokenIDs: [])
-    fileprivate var lmCachedDistributionCount = 0
     fileprivate var encodeCache: [String: [Int]] = [:]
     fileprivate var tokenCharCache: [Int: Character?] = [:]
     fileprivate var cachedInputStyle: InputStyle?
@@ -193,15 +214,93 @@ final class ZenzaiTypoGenerationCache {
     fileprivate var pendingFirstTokenIDsCache: [String: [Int]] = [:]
     fileprivate var finiteHistoryCacheNamespace: String?
     fileprivate var finiteHistoryDistributions: [[Int]: ZenzaiTypoLMDistribution] = [:]
-    fileprivate var incrementalCheckpoint: ZenzaiTypoIncrementalCheckpoint?
+    private var promptStates: OrderedDictionary<String, ZenzaiTypoPromptState> = [:]
     var lastMetrics = ZenzaiTypoGenerationMetrics()
+
+    private var current: ZenzaiTypoPromptState? {
+        self.promptStates[self.prompt]
+    }
+
+    fileprivate var promptTokenIDs: [Int] {
+        self.current?.promptTokenIDs ?? []
+    }
+
+    fileprivate var lmRootState: ZenzaiTypoLMState {
+        self.current?.lmRootState ?? ZenzaiTypoLMState(emittedTokenIDs: [])
+    }
+
+    fileprivate var lmCachedDistributionCount: Int {
+        self.current?.lmCachedDistributionCount ?? 0
+    }
+
+    /// プロンプトを選ぶ。前に使ったプロンプトなら状態の木と checkpoint をそのまま使う
+    fileprivate func selectPrompt(_ prompt: String, encode: (String) -> [Int]) {
+        self.prompt = prompt
+        if let state = self.promptStates.removeValue(forKey: prompt), !state.promptTokenIDs.isEmpty {
+            self.promptStates[prompt] = state
+        } else {
+            self.promptStates[prompt] = ZenzaiTypoPromptState(promptTokenIDs: encode(prompt))
+        }
+        while self.promptStates.count > Self.maxPromptStateCount {
+            self.promptStates.removeFirst()
+        }
+        if let current, current.lmCachedDistributionCount > Self.maxCachedDistributionCountPerPrompt {
+            current.lmRootState = ZenzaiTypoLMState(emittedTokenIDs: [])
+            current.lmCachedDistributionCount = 0
+            current.incrementalCheckpoints = []
+        }
+    }
+
+    fileprivate func didCacheDistribution() {
+        self.current?.lmCachedDistributionCount += 1
+    }
+
+    /// 今の入力の探索を途中から始められる checkpoint のうち，最も進んだもの。
+    /// checkpoint は，保存した入力の末尾2文字に触れる前の beam なので，その入力を先頭に含む入力(同じ入力を含む)なら同じ探索になる
+    fileprivate func incrementalCheckpoint(
+        inputStyle: InputStyle,
+        config: ExperimentalTypoCorrectionConfig,
+        observedInputPieces: [InputPiece],
+        observedCharacters: [Character]
+    ) -> ZenzaiTypoIncrementalCheckpoint? {
+        self.current?.incrementalCheckpoints
+            .filter {
+                $0.prompt == self.prompt
+                    && $0.inputStyle == inputStyle
+                    && $0.config == config
+                    && $0.observedInputPieces.count <= observedInputPieces.count
+                    && observedInputPieces.starts(with: $0.observedInputPieces)
+                    && observedCharacters.starts(with: $0.observedCharacters)
+            }
+            .max { $0.completedStepCount < $1.completedStepCount }
+    }
+
+    fileprivate func storeIncrementalCheckpoint(_ checkpoint: ZenzaiTypoIncrementalCheckpoint) {
+        guard let current else {
+            return
+        }
+        current.incrementalCheckpoints.removeAll {
+            $0.inputStyle == checkpoint.inputStyle
+                && $0.config == checkpoint.config
+                && $0.observedInputPieces == checkpoint.observedInputPieces
+                && $0.observedCharacters == checkpoint.observedCharacters
+        }
+        current.incrementalCheckpoints.append(checkpoint)
+        if current.incrementalCheckpoints.count > Self.maxIncrementalCheckpointCount {
+            current.incrementalCheckpoints.removeFirst(current.incrementalCheckpoints.count - Self.maxIncrementalCheckpointCount)
+        }
+    }
+
+    fileprivate func clearIncrementalCheckpoints() {
+        for state in self.promptStates.values {
+            state.incrementalCheckpoints = []
+        }
+    }
 
     func invalidateAll() {
         self.prompt = ""
-        self.promptTokenIDs = []
         self.vocabSize = 0
-        self.lmRootState = ZenzaiTypoLMState(emittedTokenIDs: [])
-        self.lmCachedDistributionCount = 0
+        self.promptStates = [:]
         self.encodeCache = [:]
         self.tokenCharCache = [:]
         self.cachedInputStyle = nil
@@ -209,18 +308,16 @@ final class ZenzaiTypoGenerationCache {
         self.pendingFirstTokenIDsCache = [:]
         self.finiteHistoryCacheNamespace = nil
         self.finiteHistoryDistributions = [:]
-        self.incrementalCheckpoint = nil
     }
 
     func invalidateForModelChange() {
-        self.lmRootState = ZenzaiTypoLMState(emittedTokenIDs: [])
-        self.lmCachedDistributionCount = 0
+        self.prompt = ""
+        self.promptStates = [:]
         self.encodeCache = [:]
         self.tokenCharCache = [:]
         self.pendingFirstTokenIDsCache = [:]
         self.finiteHistoryCacheNamespace = nil
         self.finiteHistoryDistributions = [:]
-        self.incrementalCheckpoint = nil
     }
 }
 
@@ -243,22 +340,55 @@ private struct KeyTopology: Sendable {
 
     let id: ID
     private let neighborDistancesByCharacter: [Character: [Character: Float]]
+    /// 同じキーを続けて2回打ってしまった誤り（チャタリング・押し直し）を、余分な1打として扱うときの距離。nilなら扱わない。
+    let repeatedKeyDistance: Float?
+    /// ローマ字で余分に入った母音（tutuTa → tutta）を、隣のキーでなくても余分な1打として扱うときの距離。nilなら扱わない。
+    let extraVowelDistance: Float?
+    /// 打ち忘れたかもしれない文字（母音と、直前と同じ文字）を補うときの手間。nilなら打ち忘れを扱わない。
+    let omissionCost: Float?
+
+    init(id: ID, neighborDistancesByCharacter: [Character: [Character: Float]], repeatedKeyDistance: Float? = nil,
+         extraVowelDistance: Float? = nil, omissionCost: Float? = nil) {
+        self.id = id
+        self.neighborDistancesByCharacter = neighborDistancesByCharacter
+        self.repeatedKeyDistance = repeatedKeyDistance
+        self.extraVowelDistance = extraVowelDistance
+        self.omissionCost = omissionCost
+    }
+
+    static let romajiVowels: Set<Character> = ["a", "i", "u", "e", "o"]
 
     func neighborDistances(around character: Character) -> [Character: Float] {
         self.neighborDistancesByCharacter[character, default: [:]]
     }
 
+    /// ローマ字入力では、キーが離れていても母音どうしを取り違えやすい（onegai → onagai）。
+    /// 母音どうしを、まだ近傍でなければ distance の近傍として加える。
+    private static func addingVowelConfusion(to distances: [Character: [Character: Float]], distance: Float) -> [Character: [Character: Float]] {
+        var result = distances
+        let vowels: [Character] = ["a", "i", "u", "e", "o"]
+        for source in vowels {
+            for target in vowels where target != source && result[source]?[target] == nil {
+                result[source, default: [:]][target] = distance
+            }
+        }
+        return result
+    }
+
     /// magic keyboardの配置を基にしたQWERTY近傍座標。単位距離はキー間隔1つ分。
     static let macOSStandardQwerty = KeyTopology(
         id: .macOSStandardQwerty,
-        neighborDistancesByCharacter: Self.buildCoordinateNeighborDistances(
+        neighborDistancesByCharacter: Self.addingVowelConfusion(to: Self.buildCoordinateNeighborDistances(
             coordinates: [
                 "1": (-1.0, 0), "2": (0.25, 0), "3": (1.25, 0), "4": (2.25, 0), "5": (3.25, 0), "6": (4.25, 0), "7": (5.25, 0), "8": (6.25, 0), "9": (7.25, 0), "0": (8.25, 0), "-": (9.25, 0), "^": (10.25, 0),
                 "q": (0.00, 1), "w": (1.00, 1), "e": (2.00, 1), "r": (3.00, 1), "t": (4.00, 1), "y": (5.00, 1), "u": (6.00, 1), "i": (7.00, 1), "o": (8.00, 1), "p": (9.00, 1), "@": (10.00, 1), "[": (11.00, 1),
                 "a": (0.25, 2), "s": (1.25, 2), "d": (2.25, 2), "f": (3.25, 2), "g": (4.25, 2), "h": (5.25, 2), "j": (6.25, 2), "k": (7.25, 2), "l": (8.25, 2), ";": (9.25, 2), "]": (10.25, 2),
                 "z": (0.80, 3), "x": (1.80, 3), "c": (2.80, 3), "v": (3.80, 3), "b": (4.80, 3), "n": (5.80, 3), "m": (6.80, 3), ",": (7.80, 3), ".": (8.80, 3), "/": (9.80, 3), "_": (10.80, 3),
             ]
-        )
+        ), distance: 1.5),
+        repeatedKeyDistance: 0.7,
+        extraVowelDistance: 1.2,
+        omissionCost: 3.0
     )
 
     /// iOSのフルキーボード配置を基にしたQWERTY近傍座標。単位距離はキー間隔1つ分。Macと比べて横幅が狭く、縦幅が広い。
@@ -446,6 +576,9 @@ enum ZenzaiTypoCandidateGenerator {
         private let cache: ZenzaiTypoGenerationCache
         private let metrics: MetricsRecorder?
 
+        /// 1 回にまとめて求める分布の数の上限
+        var maximumBatchCount: Int { self.context.maximumBatchCount }
+
         init(
             context: Context,
             leftSideContext: String,
@@ -477,7 +610,7 @@ enum ZenzaiTypoCandidateGenerator {
             self.cache.cachedInputStyle = inputStyle
             self.cache.inputTransitionCache = [:]
             self.cache.pendingFirstTokenIDsCache = [:]
-            self.cache.incrementalCheckpoint = nil
+            self.cache.clearIncrementalCheckpoints()
         }
 
         private func preparePrompt(leftSideContext: String) {
@@ -487,13 +620,7 @@ enum ZenzaiTypoCandidateGenerator {
             }
             self.cache.vocabSize = vocabSize
             let prompt = ZenzPromptBuilder.typoCorrectionPromptPrefix(leftSideContext: leftSideContext)
-            if self.cache.prompt != prompt || self.cache.promptTokenIDs.isEmpty {
-                self.cache.prompt = prompt
-                self.cache.promptTokenIDs = self.context.encodeRaw(prompt)
-                self.cache.lmRootState = ZenzaiTypoLMState(emittedTokenIDs: [])
-                self.cache.lmCachedDistributionCount = 0
-                self.cache.incrementalCheckpoint = nil
-            }
+            self.cache.selectPrompt(prompt, encode: self.context.encodeRaw)
         }
 
         mutating func encodeRaw(_ text: String) -> [Int] {
@@ -598,6 +725,53 @@ enum ZenzaiTypoCandidateGenerator {
             return tokenIDs
         }
 
+        /// states のうち、まだ分布を求めていないものをまとめて求めておく。求める値は、あとで1つずつ求めたときと同じ。
+        /// 使われない状態を求めても、結果は変わらず時間だけがかかる
+        mutating func prepareDistributions(of states: some Sequence<ZenzaiTypoLMState>) {
+            let maximumBatchCount = self.context.maximumBatchCount
+            guard maximumBatchCount > 1 else {
+                return
+            }
+            var seen: Set<ObjectIdentifier> = []
+            let missing = states.filter { $0.distribution == nil && seen.insert(ObjectIdentifier($0)).inserted }
+            guard missing.count > 1 else {
+                return
+            }
+            for chunk in missing.chunks(ofCount: maximumBatchCount) {
+                let values = self.context.nextLogProbs(
+                    promptTokenIDs: self.cache.promptTokenIDs,
+                    emittedTokenIDBatch: chunk.map(\.emittedTokenIDs)
+                )
+                for (state, values) in zip(chunk, values) {
+                    guard let values else {
+                        continue
+                    }
+                    self.metrics?.value.lmEvaluationCount += 1
+                    state.distribution = ZenzaiTypoLMDistribution(nextLogProbs: values)
+                    self.cache.didCacheDistribution()
+                }
+            }
+        }
+
+        /// emittedLMState のあとに text を出力し、続けて pending の打ちかけを採点するときに分布が要る状態
+        mutating func statesNeedingDistribution(
+            emittedLMState: ZenzaiTypoLMState,
+            appendText: String,
+            pending: String,
+            table: InputTable
+        ) -> [ZenzaiTypoLMState] {
+            var states: [ZenzaiTypoLMState] = []
+            var state = emittedLMState
+            for tokenID in self.encodeRaw(appendText) {
+                states.append(state)
+                state = self.childState(parent: state, tokenID: tokenID)
+            }
+            if !pending.isEmpty, !self.pendingFirstTokenIDs(pending: pending, table: table).isEmpty {
+                states.append(state)
+            }
+            return states.filter { $0.distribution == nil }
+        }
+
         private func childState(parent: ZenzaiTypoLMState, tokenID: Int) -> ZenzaiTypoLMState {
             if let child = parent.children[tokenID] {
                 return child
@@ -648,7 +822,7 @@ enum ZenzaiTypoCandidateGenerator {
             if let finiteHistoryKey {
                 self.cache.finiteHistoryDistributions[finiteHistoryKey] = distribution
             }
-            self.cache.lmCachedDistributionCount += 1
+            self.cache.didCacheDistribution()
             return values
         }
     }
@@ -743,7 +917,8 @@ enum ZenzaiTypoCandidateGenerator {
         composingText: ComposingText,
         inputStyle: InputStyle,
         experimentalConfig: ExperimentalTypoCorrectionConfig,
-        cache: ZenzaiTypoGenerationCache
+        cache: ZenzaiTypoGenerationCache,
+        shouldStop: () -> Bool = { false }
     ) -> [ZenzaiTypoCandidate] {
         let metrics = experimentalConfig.collectsPerformanceMetrics ? MetricsRecorder() : nil
         cache.lastMetrics = .init()
@@ -792,17 +967,13 @@ enum ZenzaiTypoCandidateGenerator {
         )
         let observedInputPieces = observedElements.map(\.inputPiece)
         let observedCharacters = observedElements.map(\.character)
-        let previousInputPieces = Array(observedInputPieces.dropLast())
-        let previousCharacters = Array(observedCharacters.dropLast())
-        let resumeCheckpoint: IncrementalCheckpoint? = if
-            let checkpoint = cache.incrementalCheckpoint,
-            experimentalConfig.usesIncrementalCheckpoint,
-            checkpoint.prompt == cache.prompt,
-            checkpoint.inputStyle == inputStyle,
-            checkpoint.config == experimentalConfig,
-            checkpoint.observedInputPieces == previousInputPieces,
-            checkpoint.observedCharacters == previousCharacters {
-            checkpoint
+        let resumeCheckpoint: IncrementalCheckpoint? = if experimentalConfig.usesIncrementalCheckpoint {
+            cache.incrementalCheckpoint(
+                inputStyle: inputStyle,
+                config: experimentalConfig,
+                observedInputPieces: observedInputPieces,
+                observedCharacters: observedCharacters
+            )
         } else {
             nil
         }
@@ -812,7 +983,14 @@ enum ZenzaiTypoCandidateGenerator {
         metrics?.value.peakBeamSize = beam.count
 
         while completedStepCount < maxSteps {
-            // 1文字追加後も探索が同一である範囲だけを保存する。observedCountは最大2なので、
+            // 呼んだ側が取り消したら探索をやめる。そこまでの checkpoint は保存するので、次に同じ入力やその続きを探すときに使える
+            if shouldStop() {
+                if let nextCheckpoint {
+                    cache.storeIncrementalCheckpoint(nextCheckpoint)
+                }
+                return []
+            }
+            // 入力を後ろに足しても探索が同一である範囲だけを保存する。observedCountは最大2なので、
             // current tailの2文字前へ到達する前ならisInputTail/reachesTailの分岐に触れない。
             if experimentalConfig.usesIncrementalCheckpoint,
                observedElements.count >= 3,
@@ -852,7 +1030,9 @@ enum ZenzaiTypoCandidateGenerator {
                 break
             }
         }
-        cache.incrementalCheckpoint = nextCheckpoint
+        if let nextCheckpoint {
+            cache.storeIncrementalCheckpoint(nextCheckpoint)
+        }
 
         let finals: [Hypothesis] = {
             let consumed = beam.filter { $0.j == observedElements.count }
@@ -883,7 +1063,9 @@ enum ZenzaiTypoCandidateGenerator {
         guard !mergedFinals.isEmpty else {
             return []
         }
-        let sorted = mergedFinals.sorted(by: { $0.score > $1.score })
+        // 点数が同じ仮説の並びを訂正後の入力で決める．並びが決まらないと，打ち切り(nBest)で残る候補が実行ごとに変わり，
+        // インクリメンタルな探索と全体の探索の結果が食い違う
+        let sorted = mergedFinals.sorted(by: { $0.score != $1.score ? $0.score > $1.score : $0.correctedInput < $1.correctedInput })
         let bestScore = sorted[0].score
 
         var unique: [String: ZenzaiTypoCandidate] = [:]
@@ -906,7 +1088,79 @@ enum ZenzaiTypoCandidateGenerator {
             }
         }
 
-        return Array(unique.values.sorted(by: { $0.score > $1.score }).prefix(experimentalConfig.nBest))
+        // unique は辞書なので取り出す順が決まらない．点数が同じなら訂正後の入力の順にする
+        return Array(unique.values.sorted(by: { $0.score != $1.score ? $0.score > $1.score : $0.correctedInput < $1.correctedInput })
+            .prefix(experimentalConfig.nBest))
+    }
+
+    /// 与えた入力(打ち間違いを直した候補など)をそのまま読んだときの言語モデルの点数(対数確率)．入力ごとに返し，読めなければ nil．
+    /// ほかの方法で作った訂正の候補を，文脈を見て比べるために使う
+    static func scoreInputs<Context: ZenzCompatibleInputLanguageModelContext>(
+        context: Context,
+        leftSideContext: String,
+        inputs: [ComposingText],
+        inputStyle: InputStyle,
+        cache: ZenzaiTypoGenerationCache,
+        shouldStop: () -> Bool = { false }
+    ) -> [Float?] {
+        let mode = Self.resolveGenerationConfig(inputStyle: inputStyle)
+        var scorer = LMScorer(context: context, leftSideContext: leftSideContext, inputStyle: inputStyle, cache: cache, metrics: nil)
+        Self.prepareDistributions(
+            ofPlainInputs: inputs.map { Self.observedElements(composingText: $0, source: mode.observedSource, keyTopology: mode.keyTopology) },
+            root: cache.lmRootState,
+            table: mode.table,
+            scorer: &scorer,
+            shouldStop: shouldStop
+        )
+        return inputs.map { composingText in
+            // 取り消されたら残りは採点しない
+            guard !shouldStop() else { return nil }
+            let observedElements = Self.observedElements(composingText: composingText, source: mode.observedSource, keyTopology: mode.keyTopology)
+            guard !observedElements.isEmpty else { return nil }
+            let initial = Hypothesis(
+                correctedInput: "",
+                emittedText: "",
+                emittedLMState: cache.lmRootState,
+                j: 0,
+                prevEmittedChar: nil,
+                score: 0,
+                lmScore: 0,
+                channelCost: 0,
+                generatorState: .init(pending: "", prevInputPiece: nil, proxyLogp: 0)
+            )
+            return Self.completeHypothesis(hypothesis: initial, observedElements: observedElements, table: mode.table, scorer: &scorer)?.lmScore
+        }
+    }
+
+    /// 入力をそのまま読んで採点するときに要る分布を，入力どうしでまとめて求めておく．取り消されたら途中でやめる
+    private static func prepareDistributions<Context: ZenzCompatibleInputLanguageModelContext>(
+        ofPlainInputs inputs: [[ObservedElement]],
+        root: ZenzaiTypoLMState,
+        table: InputTable,
+        scorer: inout LMScorer<Context>,
+        shouldStop: () -> Bool
+    ) {
+        let maximumBatchCount = scorer.maximumBatchCount
+        guard maximumBatchCount > 1 else {
+            return
+        }
+        var states: [ZenzaiTypoLMState] = []
+        for observedElements in inputs where !observedElements.isEmpty {
+            var pending = ""
+            var emitted = ""
+            for element in observedElements {
+                let consumed = scorer.consumeWithEmission(pending: pending, newCharacter: element.character, table: table)
+                emitted += consumed.emitted
+                pending = consumed.pending
+            }
+            states.append(contentsOf: scorer.statesNeedingDistribution(emittedLMState: root, appendText: emitted, pending: pending, table: table))
+        }
+        for chunk in states.uniqued(on: { ObjectIdentifier($0) }).chunks(ofCount: maximumBatchCount) {
+            guard !shouldStop() else {
+                return
+            }
+            scorer.prepareDistributions(of: chunk)
+        }
     }
 
     private static func resolveGenerationConfig(inputStyle: InputStyle) -> TypoGenerationConfig {
@@ -1125,7 +1379,9 @@ enum ZenzaiTypoCandidateGenerator {
 
         if !isInputTail,
            let prevInput = baseState.prevInputPiece,
-           let insertionDistance = Self.neighborDistances(for: prevInput, topology: keyTopology)[observed] {
+           let insertionDistance = Self.neighborDistances(for: prevInput, topology: keyTopology)[observed]
+            ?? (Self.canonicalCharacter(for: prevInput) == observed ? keyTopology.repeatedKeyDistance : nil)
+            ?? (KeyTopology.romajiVowels.contains(observed) ? keyTopology.extraVowelDistance : nil) {
             let newProxyLogp = Self.pendingProxyLogProb(
                 pending: baseState.pending,
                 emittedLMState: hypothesis.emittedLMState,
@@ -1142,6 +1398,22 @@ enum ZenzaiTypoCandidateGenerator {
                 insertedState.proxyLogp = newProxyLogp
                 inserted.generatorState = insertedState
                 immediate.append(inserted)
+            }
+        }
+
+        // 打ち忘れ: 観測した文字の前に，打ち忘れたかもしれない文字（母音と，直前と同じ文字）を補う
+        if let omissionCost = keyTopology.omissionCost {
+            let prev = baseState.prevInputPiece.flatMap(Self.canonicalCharacter(for:))
+            var missing = KeyTopology.romajiVowels
+            if let prev { missing.insert(prev) }
+            for character in missing.sorted() {
+                // 同じキーの 2 回目の打ち忘れ(「ii」の 1 つ抜け)は起きやすいので，手間を半分にする
+                addAdvance(
+                    trueSeq: [character, observed],
+                    observedCount: 1,
+                    channelAdd: character == prev ? omissionCost / 2 : omissionCost,
+                    lastInputPiece: observedElement.inputPiece
+                )
             }
         }
 
@@ -1175,6 +1447,9 @@ enum ZenzaiTypoCandidateGenerator {
         var allConsumed = true
         var viableHypothesisCount = 0
 
+        // 仮説を広げるときは，ほとんどの仮説でその続きの分布が要る．先にまとめて求める
+        scorer.prepareDistributions(of: beam.lazy.filter { $0.j < observedElements.count && $0.generatorState?.proxyLogp.isFinite == true }.map(\.emittedLMState))
+
         for (parentIndex, hypothesis) in beam.enumerated() {
             if hypothesis.j >= observedElements.count {
                 viableHypothesisCount += 1
@@ -1202,12 +1477,23 @@ enum ZenzaiTypoCandidateGenerator {
 
         if !deferredRequests.isEmpty {
             deferredRequests.sort(by: { $0.upperBoundScore > $1.upperBoundScore })
+            var preparedCount = 0
             for (index, request) in deferredRequests.enumerated() {
                 if heap.unordered.count >= max(1, config.beamSize),
                    let cutoff = heap.min?.score,
                    request.upperBoundScore < cutoff {
                     metrics?.value.upperBoundPrunedHypothesisCount += deferredRequests.count - index
                     break
+                }
+                if index >= preparedCount {
+                    // この先で評価することになりそうな展開の分布を，まとめて求めておく．見込みが外れても，選ばれる仮説は変わらない
+                    preparedCount = Self.prepareDeferredRequests(
+                        deferredRequests[index...],
+                        beam: beam,
+                        cutoff: heap.unordered.count >= max(1, config.beamSize) ? heap.min?.score : nil,
+                        table: table,
+                        scorer: &scorer
+                    )
                 }
                 let parent = beam[request.parentIndex]
                 guard let baseState = parent.generatorState,
@@ -1233,6 +1519,44 @@ enum ZenzaiTypoCandidateGenerator {
         let expanded = heap.unordered.sorted(by: { $0.score > $1.score }).map(\.hypothesis)
         metrics?.value.beamPrunedHypothesisCount += max(0, viableHypothesisCount - expanded.count)
         return (expanded, allConsumed)
+    }
+
+    /// 未評価の展開(上限の点の高い順)を前から見て，評価に要る分布を 1 回分集めて求める．見た展開の次の添字を返す
+    private static func prepareDeferredRequests<Context: ZenzCompatibleInputLanguageModelContext>(
+        _ requests: ArraySlice<DeferredRequest>,
+        beam: [Hypothesis],
+        cutoff: Float?,
+        table: InputTable,
+        scorer: inout LMScorer<Context>
+    ) -> Int {
+        let maximumBatchCount = scorer.maximumBatchCount
+        guard maximumBatchCount > 1 else {
+            return requests.endIndex
+        }
+        var states: [ZenzaiTypoLMState] = []
+        var seen: Set<ObjectIdentifier> = []
+        var end = requests.startIndex
+        for request in requests {
+            if let cutoff, request.upperBoundScore < cutoff {
+                break
+            }
+            let needed = scorer.statesNeedingDistribution(
+                emittedLMState: beam[request.parentIndex].emittedLMState,
+                appendText: request.emitted,
+                pending: request.pending,
+                table: table
+            ).filter { !seen.contains(ObjectIdentifier($0)) }
+            if !states.isEmpty, states.count + needed.count > maximumBatchCount {
+                break
+            }
+            for state in needed {
+                seen.insert(ObjectIdentifier(state))
+                states.append(state)
+            }
+            end += 1
+        }
+        scorer.prepareDistributions(of: states)
+        return max(end, requests.startIndex + 1)
     }
 
     private static func evaluateAdvance<Context: ZenzCompatibleInputLanguageModelContext>(

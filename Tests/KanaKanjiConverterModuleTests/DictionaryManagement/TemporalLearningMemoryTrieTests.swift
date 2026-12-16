@@ -45,6 +45,24 @@ final class TemporalLearningMemoryTrieTests: XCTestCase {
         XCTAssertEqual(Set(prefixResult.map { $0.word }), Set([element1.word, element2.word]))
     }
 
+    /// prefixMatchの結果の順番は、子のノードの文字のIDで決まる（Dictionaryの並びに左右されない）
+    func testPrefixMatchOrderIsStable() throws {
+        var trie = TemporalLearningMemoryTrie()
+        let elements = ["ア", "イ", "ウ", "エ", "オ", "カ", "キ", "ク"].map {
+            DicdataElement(word: "テス" + $0, ruby: "テス" + $0, cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -10)
+        }
+        for element in elements {
+            trie.memorize(dicdataElement: element, chars: chars(for: element.ruby))
+        }
+        // 文字のIDの順に積み、後ろからたどるので、IDの大きい順に出る
+        let expected = elements
+            .sorted { chars(for: $0.ruby).last! > chars(for: $1.ruby).last! }
+            .map(\.word)
+        let prefix = chars(for: "テス")
+        XCTAssertEqual(trie.prefixMatch(chars: prefix).map(\.word), expected)
+        XCTAssertEqual(trie.prefixMatch(charOptions: prefix.map { [$0] }, maxCount: 3).map(\.word), Array(expected.prefix(3)))
+    }
+
     func testMemorizeTwice() throws {
         var trie = TemporalLearningMemoryTrie()
         let element1 = DicdataElement(word: "テスト", ruby: "テスト", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -10)

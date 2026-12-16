@@ -11,10 +11,12 @@ package typealias llama_seq_id = Int32
 package struct llama_context_params {
     package var seed: Int
     package var n_ctx: Int
+    package var n_seq_max: UInt32
+    package var kv_unified: Bool
     package var n_threads: Int32
     package var n_threads_batch: Int32
     package var n_batch: Int
-    package var flash_attn: Bool
+    package var flash_attn_type: Int32
     package var no_perf: Bool
 }
 package func llama_context_default_params() -> llama_context_params { unimplemented() }
@@ -22,6 +24,7 @@ package func llama_context_default_params() -> llama_context_params { unimplemen
 package typealias llama_context = OpaquePointer
 package func llama_init_from_model(_: llama_model, _: llama_context_params) -> llama_context? { unimplemented() }
 package func llama_free(_: llama_context) {}
+package func llama_set_abort_callback(_: llama_context, _: (UnsafeMutableRawPointer?) -> Bool, _: UnsafeMutableRawPointer?) {}
 
 package typealias llama_model = OpaquePointer
 package typealias llama_vocab = OpaquePointer
@@ -40,9 +43,12 @@ package func llama_model_get_vocab(_: llama_model) -> llama_vocab? { unimplement
 
 package func llama_model_load_from_file(_: String, _: llama_model_params) -> llama_model? { unimplemented() }
 
-package func llama_kv_cache_seq_rm(_: llama_context, _: llama_seq_id, _: llama_pos, _: llama_pos) {}
-package func llama_kv_cache_seq_cp(_: llama_context, _: llama_seq_id, _: llama_seq_id, _: llama_pos, _: llama_pos) {}
-package func llama_kv_cache_seq_pos_max(_: llama_context, _: llama_seq_id) -> Int { unimplemented() }
+package let LLAMA_FLASH_ATTN_TYPE_ENABLED: Int32 = 1
+package typealias llama_memory_t = OpaquePointer
+package func llama_get_memory(_: llama_context) -> llama_memory_t { unimplemented() }
+package func llama_memory_seq_rm(_: llama_memory_t, _: llama_seq_id, _: llama_pos, _: llama_pos) {}
+package func llama_memory_seq_cp(_: llama_memory_t, _: llama_seq_id, _: llama_seq_id, _: llama_pos, _: llama_pos) {}
+package func llama_memory_seq_pos_max(_: llama_memory_t, _: llama_seq_id) -> Int { unimplemented() }
 
 package struct llama_batch {
     package var token: [llama_token]
@@ -52,7 +58,7 @@ package struct llama_batch {
     package var logits: UnsafeMutablePointer<Float>
     package var n_tokens: Int
 }
-package func llama_batch_init(_: Int, _: Int, _: Int) -> llama_batch { unimplemented() }
+package func llama_batch_init(_: Int32, _: Int32, _: Int32) -> llama_batch { unimplemented() }
 package func llama_batch_free(_: llama_batch) {}
 
 package func llama_n_ctx(_: llama_context) -> Int { unimplemented() }
@@ -65,4 +71,6 @@ package func llama_token_to_piece(_: llama_vocab, _: llama_token, _: UnsafeMutab
 
 package func llama_decode(_: llama_context, _: llama_batch) -> Int { unimplemented() }
 package func llama_get_logits(_: llama_context) -> UnsafeMutablePointer<Float>? { unimplemented() }
+package func llama_get_logits_ith(_: llama_context, _: Int32) -> UnsafeMutablePointer<Float>? { unimplemented() }
+package func llama_vocab_get_text(_: llama_vocab, _: llama_token) -> UnsafePointer<CChar>? { unimplemented() }
 #endif

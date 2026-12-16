@@ -85,4 +85,54 @@ final class DicdataStoreTests: XCTestCase {
             XCTFail("searchNodeIndex failed for user ruby 'か'")
         }
     }
+
+    /// 複数のシャードにまたがる添字を渡しても、辞書データがシャードの番号の順に返る（実行ごとに順番が変わらない）
+    func testDicdataOrderAcrossShardsIsStable() throws {
+        let userDir = try tmpDir("user-shards")
+        defer {
+            try? FileManager.default.removeItem(at: userDir)
+        }
+        // 2文字の読みを、複数のシャードに分かれる数だけ作る
+        let kana: [Character] = (UInt32(0x3041) ... 0x3093).compactMap(Unicode.Scalar.init).map(Character.init)
+        let entries: [DicdataElement] = kana.flatMap { first in
+            kana.map { second in
+                let ruby = String([first, second])
+                return DicdataElement(word: ruby, ruby: ruby, lcid: 10, rcid: 10, mid: 1, value: -100)
+            }
+        }
+        let cmap = charMap(kana)
+        try DictionaryBuilder.exportDictionary(
+            entries: entries,
+            to: userDir,
+            baseName: "user",
+            shardByFirstCharacter: false,
+            char2UInt8: cmap
+        )
+        let store = DicdataStore(dictionaryURL: dictionaryMockURL)
+        let state = store.prepareState()
+        state.updateUserDictionaryURL(userDir, forceReload: false)
+        guard let louds = store.loadLOUDS(query: "user", state: state) else {
+            return XCTFail("Failed to load LOUDS for user")
+        }
+        // シャードごとに添字を1つずつ選ぶ
+        var indexOfShard: [Int: Int] = [:]
+        for entry in entries {
+            guard let index = louds.searchNodeIndex(chars: toIDs(entry.ruby, cmap)) else {
+                return XCTFail("searchNodeIndex failed for user ruby '\(entry.ruby)'")
+            }
+            let shard = index >> DictionaryBuilder.shardShift
+            if indexOfShard[shard] == nil {
+                indexOfShard[shard] = index
+            }
+        }
+        XCTAssertGreaterThanOrEqual(indexOfShard.count, 3)
+        let indices = indexOfShard.keys.sorted().compactMap { indexOfShard[$0] }
+        let expected = indices.flatMap { store.getDicdataFromLoudstxt3(identifier: "user", indices: [$0], state: state).map(\.ruby) }
+        XCTAssertEqual(expected.count, indices.count)
+        // Dictionaryの並びはインスタンスごとに変わりうるので、何度か確かめる
+        for _ in 0 ..< 16 {
+            let got = store.getDicdataFromLoudstxt3(identifier: "user", indices: indices.shuffled(), state: state)
+            XCTAssertEqual(got.map(\.ruby), expected)
+        }
+    }
 }

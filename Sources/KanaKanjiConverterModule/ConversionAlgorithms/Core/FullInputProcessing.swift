@@ -32,6 +32,8 @@ extension Kana2Kanji {
         N_best: Int,
         needTypoCorrection: Bool,
         preprocessedLattice: Lattice? = nil,
+        mergesSameSurface: Bool = false,
+        pathScorer: ConvertRequestOptions.PathScorer? = nil,
         dicdataStoreState: DicdataStoreState
     ) -> (result: LatticeNode, lattice: Lattice) {
         debug("新規に計算を行います。inputされた文字列は\(inputData.input.count)文字分の\(inputData.convertTarget)")
@@ -39,6 +41,7 @@ extension Kana2Kanji {
         let inputCount: Int = inputData.input.count
         let surfaceCount = inputData.convertTarget.count
         let indexMap = LatticeDualIndexMap(inputData)
+        let reading: [Character] = pathScorer?.wordScore == nil ? [] : Array(inputData.convertTarget)
         let latticeIndices = indexMap.indices(inputCount: inputCount, surfaceCount: surfaceCount)
         let lattice: Lattice
         if let preprocessedLattice {
@@ -69,6 +72,7 @@ extension Kana2Kanji {
                 rawNodes: rawNodes
             )
         }
+        var nextNodeGroups = NextNodeGroups(lattice, dicdataStore: self.dicdataStore)
         // 「i文字目から始まるnodes」に対して
         for (isHead, nodeArray) in lattice.indexedNodes(indices: latticeIndices) {
             // それぞれのnodeに対して
@@ -76,7 +80,7 @@ extension Kana2Kanji {
                 if node.prevs.isEmpty {
                     continue
                 }
-                if self.dicdataStore.shouldBeRemoved(data: node.data) {
+                if node.shouldBeRemoved(self.dicdataStore) {
                     continue
                 }
                 // 生起確率を取得する。
@@ -88,50 +92,107 @@ extension Kana2Kanji {
                     // valuesを更新する
                     node.values = node.prevs.map {$0.totalValue + wValue}
                 }
+                node.addPathScores(pathScorer, reading: reading, indexMap: indexMap)
                 // 後続ノードのindex（正規化する）
                 let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                 // 文字数がcountと等しい場合登録する
                 if nextIndex.surfaceIndex == surfaceCount {
-                    self.updateResultNode(with: node, resultNode: result)
+                    self.updateResultNode(with: node, resultNode: result, pathScorer: pathScorer)
                 } else {
-                    self.updateNextNodes(with: node, nextNodes: lattice[index: nextIndex], nBest: N_best)
+                    self.updateNextNodes(with: node, nextNodes: nextNodeGroups.groups(at: nextIndex), nBest: N_best, mergesSameSurface: mergesSameSurface)
                 }
             }
         }
         return (result: result, lattice: lattice)
     }
 
-    func updateResultNode(with node: LatticeNode, resultNode: LatticeNode) {
-        for index in node.prevs.indices {
-            let newnode: RegisteredNode = node.getRegisteredNode(index, value: node.values[index])
-            resultNode.prevs.append(newnode)
+    func updateResultNode(with node: LatticeNode, resultNode: LatticeNode, pathScorer: ConvertRequestOptions.PathScorer? = nil) {
+        guard let prevs = node.registeredPrevs, !prevs.nodes.isEmpty else {
+            return
+        }
+        let paths = prevs.nodes.indices.map { node.registeredPath($0) }
+        // 文末の点
+        let ends = pathScorer?.score(paths.map { $0.history }, nil)
+        for (index, path) in paths.enumerated() {
+            let end = ends.map { index < $0.count ? PValue($0[index]) : 0 } ?? 0
+            resultNode.prevs.append(RegisteredNode(path: path, totalValue: node.values[index] + end))
         }
     }
+
     /// N-Best計算を高速に実行しつつ、遷移先ノードを更新する
-    func updateNextNodes(with node: LatticeNode, nextNodes: some Sequence<LatticeNode>, nBest: Int) {
-        let ccLatter = self.dicdataStore.getCCLatter(node.data.rcid)
-        for nextnode in nextNodes {
-            if self.dicdataStore.shouldBeRemoved(data: nextnode.data) {
-                continue
+    /// - Parameter nextNodes: 遷移先のノードを，左の品詞ごとにまとめたもの。組の中のノードは経路の一覧を共有しているので，登録は組ごとに1回で済む
+    /// - Parameter mergesSameSurface: 同じ表記になる経路(語の区切りや品詞だけが違う経路)は，点の高い 1 本だけを残す。
+    ///   残りの枠に違う表記の経路が入るので，N-best を増やさずに文全体の候補の種類が増える
+    func updateNextNodes(with node: LatticeNode, nextNodes: (input: [NextNodeGroups.Group], surface: [NextNodeGroups.Group]), nBest: Int, mergesSameSurface: Bool = false) {
+        guard !(nextNodes.input.isEmpty && nextNodes.surface.isEmpty), let prevs = node.registeredPrevs, let bestValue = node.values.max() else {
+            return
+        }
+        let ccLine = self.dicdataStore.getCCLatter(node.data.rcid).ccLine
+        // 枠が埋まっていて，いちばん良い経路でも最下位を上回らない組には，登録されるものが無い
+        func accepts(_ group: NextNodeGroups.Group) -> Bool {
+            guard group.prevs.nodes.count == nBest, let last = group.prevs.nodes.last else {
+                return true
             }
+            return !(last.totalValue >= (ccLine?[group.lcid] ?? -25) + bestValue)
+        }
+        guard nextNodes.input.contains(where: accepts) || nextNodes.surface.contains(where: accepts) else {
+            return
+        }
+        let word = node.data.word
+        let surfaceHashes: [UInt64] = mergesSameSurface ? prevs.nodes.map { RegisteredNode.surfaceHash($0.surfaceHash, appending: word) } : []
+        let values = node.values
+        // このノードまでの経路。どの組に登録しても同じなので，初めて登録するときに1回だけ作る
+        var paths: [RegisteredPath?] = .init(repeating: nil, count: values.count)
+
+        func update(_ group: NextNodeGroups.Group) {
             // クラスの連続確率を計算する。
-            let ccValue: PValue = ccLatter.get(nextnode.data.lcid)
+            let ccValue: PValue = ccLine?[group.lcid] ?? -25
+            var nodes: [RegisteredNode] = []
+            swap(&nodes, &group.prevs.nodes)
+            nodes.reserveCapacity(nBest)
             // nodeの持っている全てのprevnodeに対して
-            for (index, value) in node.values.enumerated() {
-                let newValue: PValue = ccValue + value
+            for index in values.indices {
+                let newValue: PValue = ccValue + values[index]
                 // 追加すべきindexを取得する
-                let lastindex: Int = (nextnode.prevs.lastIndex(where: {$0.totalValue >= newValue}) ?? -1) + 1
-                if lastindex == nBest {
+                var position = nodes.count
+                while position > 0, !(nodes[position - 1].totalValue >= newValue) {
+                    position -= 1
+                }
+                if position == nBest {
                     continue
                 }
-                let newnode: RegisteredNode = node.getRegisteredNode(index, value: newValue)
-                // カウントがオーバーしている場合は除去する
-                if nextnode.prevs.count >= nBest {
-                    nextnode.prevs.removeLast()
+                var same: Int?
+                if mergesSameSurface {
+                    let surfaceHash = surfaceHashes[index]
+                    same = nodes.firstIndex(where: { $0.surfaceHash == surfaceHash })
+                    // 同じ表記の経路がすでにある。点の高い方だけを残す
+                    if let same, same < position {
+                        continue
+                    }
+                }
+                let path: RegisteredPath
+                if let made = paths[index] {
+                    path = made
+                } else {
+                    path = node.registeredPath(index)
+                    paths[index] = path
+                }
+                if let same {
+                    nodes.remove(at: same)
+                } else if nodes.count >= nBest {
+                    // カウントがオーバーしている場合は除去する
+                    nodes.removeLast()
                 }
                 // removeしてからinsertした方が速い (insertはO(N)なので)
-                nextnode.prevs.insert(newnode, at: lastindex)
+                nodes.insert(RegisteredNode(path: path, totalValue: newValue), at: position)
             }
+            swap(&nodes, &group.prevs.nodes)
+        }
+        for group in nextNodes.input where accepts(group) {
+            update(group)
+        }
+        for group in nextNodes.surface where accepts(group) {
+            update(group)
         }
     }
 }

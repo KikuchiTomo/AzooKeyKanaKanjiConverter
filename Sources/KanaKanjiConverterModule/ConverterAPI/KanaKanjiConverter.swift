@@ -28,7 +28,6 @@ public final class KanaKanjiConverter {
         var lattice: Lattice = .init()
         var completedData: Candidate?
         var zenzaiCache: Kana2Kanji.ZenzaiCache?
-        var zenzaiTypoCache: ZenzaiTypoGenerationCache = .init()
         var ngramCache: NGramCache = .init()
         var predictiveInputCache: PredictiveInputCacheEntry?
         var stablePredictionCandidateCache: StablePredictionCandidateCacheEntry?
@@ -69,6 +68,17 @@ public final class KanaKanjiConverter {
     /// 完全な入力・文脈・制約をキーにする純粋なメモ化結果。
     /// compositionではなく、このConverterインスタンスの寿命に紐づける。
     var zenzaiMemoizationCache = ZenzaiMemoizationCache()
+    /// この変換器の変換(`requestCandidates`)と候補の採点(`experimentalScoreCandidates`)の推論を，ほかのスレッドから途中でやめさせるための印。
+    /// 打ち間違いの訂正の探索には効かない。nil ならやめない。
+    /// - Warning: このAPIは experimental であり、予告なく変更または削除される可能性があります。
+    public var inferenceInterruption: InferenceInterruption? {
+        didSet { self.zenzaiMemoizationCache.interruption = self.inferenceInterruption }
+    }
+    /// typo 探索の LM 補助キャッシュ。入力・プロンプト・モデルから決まる純粋なメモ化なので、
+    /// composition の終了では捨てず、このConverterインスタンスの寿命に紐づける。
+    private let zenzaiTypoCache = ZenzaiTypoGenerationCache()
+    /// `experimentalBestWholeConversion` が，読みの続きごとに引いた語を覚えておく入れ物。
+    private let bestPathLookupCache = BestPathLookupCache()
     private var zenzaiPersonalization: (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)?
     public private(set) var zenzStatus: String = ""
     private var dicdataStoreState: DicdataStoreState
@@ -152,6 +162,8 @@ public final class KanaKanjiConverter {
     /// compositionを終了せずに再計算可能なキャッシュだけを解放したい場合に利用します。
     public func purgeZenzaiMemoizationCache() {
         self.zenzaiMemoizationCache = .init()
+        self.zenzaiMemoizationCache.interruption = self.inferenceInterruption
+        self.zenzaiTypoCache.invalidateAll()
     }
 
     private func getZenzaiPersonalization(mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode?) -> (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)? {
@@ -266,11 +278,6 @@ public final class KanaKanjiConverter {
             do {
                 self.zenz = try Zenz.shared(resourceURL: modelURL)
                 self.purgeZenzaiMemoizationCache()
-                self.sessions = self.sessions.mapValues { state in
-                    let next = state
-                    next.zenzaiTypoCache.invalidateForModelChange()
-                    return next
-                }
                 self.zenzStatus = "load \(modelURL.absoluteString)"
                 return self.zenz
             } catch {
@@ -353,7 +360,8 @@ public final class KanaKanjiConverter {
         composingText: ComposingText,
         options: ConvertRequestOptions,
         inputStyle: InputStyle,
-        config: ExperimentalTypoCorrectionConfig = .init()
+        config: ExperimentalTypoCorrectionConfig = .init(),
+        shouldStop: () -> Bool = { false }
     ) -> [ZenzaiTypoCandidate] {
         debug("[Warning] KanaKanjiConverter.experimentalRequestTypoCorrection is experimental and may change without notice.")
         switch config.languageModel {
@@ -371,7 +379,8 @@ public final class KanaKanjiConverter {
                 composingText: composingText,
                 inputStyle: inputStyle,
                 experimentalConfig: config,
-                cache: self.currentSessionState.zenzaiTypoCache
+                cache: self.zenzaiTypoCache,
+                shouldStop: shouldStop
             )
         case .ngram:
             guard let context = ZenzaiTypoCandidateGenerator.resolveNGramContext(
@@ -386,14 +395,112 @@ public final class KanaKanjiConverter {
                 composingText: composingText,
                 inputStyle: inputStyle,
                 experimentalConfig: config,
-                cache: self.currentSessionState.zenzaiTypoCache
+                cache: self.zenzaiTypoCache,
+                shouldStop: shouldStop
             )
         }
     }
 
+    /// 与えた入力をそのまま読んだときの Zenzai の言語モデルの点数(対数確率)。入力ごとに返し、使えなければ nil。
+    /// ほかの方法で作った打ち間違いの訂正の候補を、文脈を見て比べるために使う。
+    public func experimentalScoreTypoInputs(
+        leftSideContext: String,
+        inputs: [ComposingText],
+        options: ConvertRequestOptions,
+        inputStyle: InputStyle,
+        shouldStop: () -> Bool = { false }
+    ) -> [Float?] {
+        guard options.zenzaiMode.enabled, let zenz = self.getModel(modelURL: options.zenzaiMode.weightURL) else {
+            return inputs.map { _ in nil }
+        }
+        return zenz.scoreTypoInputs(
+            leftSideContext: leftSideContext,
+            inputs: inputs,
+            inputStyle: inputStyle,
+            cache: self.zenzaiTypoCache,
+            shouldStop: shouldStop
+        )
+    }
+
+    /// 読み(convertTarget)と文脈のもとで，与えた表記ごとの Zenzai の対数確率 log P(表記 | 読み, 文脈) を返す実験的API。
+    ///
+    /// 表記のトークン列を，共通の先頭を 1 つにまとめた木にして 1 回の推論で評価する(検証木)。どの方法で作った候補も
+    /// 同じ物差しで比べられる。前の表記ほど優先して木に入れ，入りきらなかった表記(トークンの数か候補の数の上限を超えたもの)は nil。
+    /// Zenzai が使えないときと推論に失敗したときもすべて nil。
+    /// - Parameters:
+    ///   - texts: 採点する表記
+    ///   - convertTarget: 読み(ひらがな)
+    ///   - options: Zenzai のモデルと左文脈(zenzaiMode)
+    ///   - maximumTreeTokens: 1 回の推論で評価するトークンの数の上限(根を含む)。時間はおおむねこれに比例する
+    ///   - maximumCandidates: 木に入れる表記の数の上限
+    /// - Warning: このAPIは experimental であり、予告なく変更または削除される可能性があります。
+    public func experimentalScoreCandidates(
+        _ texts: [String],
+        convertTarget: String,
+        options: ConvertRequestOptions,
+        maximumTreeTokens: Int = 192,
+        maximumCandidates: Int = 16
+    ) -> ExperimentalCandidateScores {
+        guard !texts.isEmpty, options.zenzaiMode.enabled, let zenz = self.getModel(modelURL: options.zenzaiMode.weightURL) else {
+            return ExperimentalCandidateScores(scores: texts.map { _ in nil }, evaluatedTokens: 0, decodedPromptTokens: 0)
+        }
+        let result = zenz.scoreCandidates(
+            convertTarget: convertTarget,
+            texts: texts,
+            versionDependentConfig: options.zenzaiMode.versionDependentMode,
+            maximumTreeTokens: maximumTreeTokens,
+            maximumCandidates: maximumCandidates,
+            interruption: self.inferenceInterruption
+        )
+        return ExperimentalCandidateScores(
+            scores: result.scores,
+            evaluatedTokens: result.evaluatedTokens,
+            decodedPromptTokens: result.decodedPromptTokens
+        )
+    }
+
+    /// 与えた表記が，読み全体を辞書の語でそのまま変換して作れるかを確かめる(読みにそろえる)。
+    ///
+    /// 表記を先頭の制約にして格子を引き直し，読み全体で同じ表記になる経路があれば，その候補(語ごとの表記・読み・品詞)を返す。
+    /// (制約の hasEOS はカーソルの位置で終わる変換のためのもので，最後の語を制約より短い経路にしか付けないので使わない)
+    /// 作れなければ nil。ほかのモデルが出した表記が読みと合うかを確かめ，文節に分けるのに使う。
+    /// - Parameters:
+    ///   - text: 確かめる表記
+    ///   - reading: 読み(ひらがな)
+    ///   - options: 辞書・学習の設定(Zenzai は使わない)
+    /// - Warning: このAPIは experimental であり、予告なく変更または削除される可能性があります。
+    public func experimentalAlignText(_ text: String, reading: String, options: ConvertRequestOptions) -> Candidate? {
+        guard !text.isEmpty, !reading.isEmpty else {
+            return nil
+        }
+        self.dicdataStoreState.updateIfRequired(options: options)
+        var composing = ComposingText()
+        composing.insertAtCursorPosition(reading, inputStyle: .direct)
+        let constraint = Kana2Kanji.PrefixConstraint(Array(text.utf8))
+        let result = self.converter.kana2lattice_all_with_prefix_constraint(
+            composing,
+            N_best: 3,
+            constraint: constraint,
+            dicdataStoreState: self.dicdataStoreState
+        )
+        let candidates = result.result.getCandidateData().map(self.converter.processClauseCandidate)
+        return candidates.first { $0.text == text }
+    }
+
     /// 直前のLMベース typo correctionが行った探索量。性能テスト・診断用。
     var latestExperimentalTypoCorrectionMetrics: ZenzaiTypoGenerationMetrics {
-        self.currentSessionState.zenzaiTypoCache.lastMetrics
+        self.zenzaiTypoCache.lastMetrics
+    }
+
+    /// 辞書のファイルから読んだ語と、読みの続きごとに引いた語を覚えておくときの、語の数の上限(それぞれにかかる)。
+    /// 0(既定)なら覚えず、変換のたびにファイルから読む。
+    /// 似た読みを続けて何百回も変換する使い方で、変換の結果を変えずに速くする。覚えるぶんメモリを使う(1語におよそ100バイト)
+    public var maximumCachedDictionaryWordCount: Int {
+        get { self.converter.dicdataStore.maximumCachedWordCount }
+        set {
+            self.converter.dicdataStore.maximumCachedWordCount = newValue
+            self.bestPathLookupCache.maximumWordCount = newValue
+        }
     }
 
     /// 入力する言語が分かったらこの関数をなるべく早い段階で呼ぶことで、SpellCheckerの初期化が行われ、変換がスムーズになる
@@ -964,7 +1071,11 @@ public final class KanaKanjiConverter {
         // テンプレート候補の `text` は表示用に展開済みなので、ラティスや辞書候補との比較には元の表記を使う。
         let prefixText = prefixCandidate.map { self.prefixText(of: $0) }
         // 比較的大きい配列（〜1000、2000程度の候補が含まれることがある）
-        let clauseResult = result.result.getCandidateData()
+        // 外の点で上位だけを並べ直す変換では，その上位と最初の文節の候補だけを組み立てる
+        let rescores = (options.candidateRescorer != nil || options.candidateDetailRescorer != nil) && !options.zenzaiMode.enabled
+        let resultPaths: ResultPaths? = rescores && !options.requireJapanesePrediction.isEnabled && prefixText == nil
+            ? ResultPaths(result.result.prevs, converter: self.converter) : nil
+        let clauseResult = resultPaths?.firstClauseData() ?? result.result.getCandidateData()
         if clauseResult.isEmpty {
             self.invalidateStablePredictionCandidateCache()
             let candidates = self.candidates(
@@ -977,8 +1088,10 @@ public final class KanaKanjiConverter {
         // 予測変換用のベスト候補
         var bestCandidateDataForPrediction: CandidateData?
         // 文章全体を変換した場合の候補上位5件を作る（不要なときはlazyで中間配列を避ける）
-        let wholeSentenceUniqueCandidates: [Candidate]
-        if options.requireJapanesePrediction.isEnabled {
+        var wholeSentenceUniqueCandidates: [Candidate]
+        if let resultPaths {
+            wholeSentenceUniqueCandidates = resultPaths.topCandidates(limit: max(options.candidateRescoreCount, 2))
+        } else if options.requireJapanesePrediction.isEnabled {
             let clauseResultCandidates = clauseResult.map { self.converter.processClauseCandidate($0) }
             let candidatePairs = zip(clauseResult, clauseResultCandidates)
             let prefixPairs = prefixText.map { text in candidatePairs.filter { $0.1.text.hasPrefix(text) } } ?? []
@@ -988,6 +1101,50 @@ public final class KanaKanjiConverter {
             wholeSentenceUniqueCandidates = self.getUniqueCandidate(clauseResultCandidates)
         } else {
             wholeSentenceUniqueCandidates = self.getUniqueCandidate(clauseResult.lazy.map { self.converter.processClauseCandidate($0) })
+        }
+        // 外の言語モデルで文全体の候補を並べ直す(Zenzai を使わないときだけ)
+        // 経路の点も再ランキングの点も足していない候補(1 語の入力の選び直しに使う)．経路の点を足した変換では nil
+        let plainCandidates: [Candidate]? = options.pathScorer == nil ? wholeSentenceUniqueCandidates : nil
+        if rescores, wholeSentenceUniqueCandidates.count > 1 {
+            var top = wholeSentenceUniqueCandidates.min(count: max(options.candidateRescoreCount, 1), sortedBy: {$0.value > $1.value})
+            let bonus = options.candidateDetailRescorer?(top, inputData.convertTarget) ?? options.candidateRescorer?(top.map(\.text)) ?? []
+            if bonus.count == top.count {
+                for index in top.indices { top[index].value += PValue(bonus[index]) }
+                wholeSentenceUniqueCandidates = top
+            }
+        }
+        // 1 番目になる候補が辞書の 1 語だけなら，辞書の値に singleWordRescorer の点を足して選び直す
+        if let rescorer = options.singleWordRescorer, !options.zenzaiMode.enabled, wholeSentenceUniqueCandidates.count > 1 {
+            // 辞書の値の上位に scorer の点を足した候補
+            func rescored(_ candidates: [Candidate], with scorer: @Sendable ([String]) -> [Float]) -> [Candidate]? {
+                guard candidates.count > 1 else { return nil }
+                var top = candidates.min(count: max(options.candidateRescoreCount, 1), sortedBy: {$0.value > $1.value})
+                let bonus = scorer(top.map(\.text))
+                guard bonus.count == top.count else { return nil }
+                for index in top.indices { top[index].value += PValue(bonus[index]) }
+                return top
+            }
+            if let plainCandidates {
+                if let best = wholeSentenceUniqueCandidates.max(by: {$0.value < $1.value}), best.data.count == 1,
+                   let top = rescored(plainCandidates, with: rescorer) {
+                    wholeSentenceUniqueCandidates = top
+                }
+            } else if let detector = options.singleWordDetector, wholeSentenceUniqueCandidates.contains(where: {$0.data.count == 1}) {
+                // 経路の点を足した変換．経路の点は 1 語だけの入力を 2 語に分けることがある(かくす → 各ス)ので，経路の点を足した並びでは決めない．
+                // 候補に 1 語のものがあるときだけ，経路の点なしで求め直し(1 語になる入力は短い．使い回すラティスには触らない)，
+                // その並び(辞書の値 + singleWordDetector の点)の 1 番目が 1 語なら，経路の点を足さない変換と同じ候補を返す
+                let plain = self.converter.kana2lattice_all(
+                    inputData,
+                    N_best: options.N_best,
+                    needTypoCorrection: self.isClassicTypoCorrectionEnabled(options),
+                    dicdataStoreState: self.dicdataStoreState
+                )
+                let candidates = self.getUniqueCandidate(plain.result.getCandidateData().lazy.map { self.converter.processClauseCandidate($0) })
+                if let best = rescored(candidates, with: detector)?.max(by: {$0.value < $1.value}), best.data.count == 1,
+                   let top = rescored(candidates, with: rescorer) {
+                    wholeSentenceUniqueCandidates = top
+                }
+            }
         }
         // ユーザショートカット（全文一致のみ）候補を抽出
         let userShortcutsCandidates: [Candidate] = {
@@ -1225,7 +1382,7 @@ public final class KanaKanjiConverter {
     ///   - N_best: 計算途中で保存する候補数。実際に得られる候補数とは異なる。
     /// - Returns:
     ///   結果のラティスノードと、計算済みノードの全体
-    private func convertToLattice(_ inputData: ComposingText, N_best: Int, zenzaiMode: ConvertRequestOptions.ZenzaiMode, needTypoCorrection: Bool) -> (result: LatticeNode, lattice: Lattice)? {
+    private func convertToLattice(_ inputData: ComposingText, N_best: Int, zenzaiMode: ConvertRequestOptions.ZenzaiMode, needTypoCorrection: Bool, mergesSameSurface: Bool = false, pathScorer: ConvertRequestOptions.PathScorer? = nil) -> (result: LatticeNode, lattice: Lattice)? {
         if inputData.convertTarget.isEmpty {
             return nil
         }
@@ -1256,6 +1413,8 @@ public final class KanaKanjiConverter {
                 inputData,
                 N_best: N_best,
                 needTypoCorrection: needTypoCorrection,
+                mergesSameSurface: mergesSameSurface,
+                pathScorer: pathScorer,
                 dicdataStoreState: self.dicdataStoreState
             )
             self.updateCurrentSessionState {
@@ -1268,7 +1427,7 @@ public final class KanaKanjiConverter {
 
         // 完全一致の場合
         if previousInputData == inputData {
-            let result = converter.kana2lattice_no_change(N_best: N_best, previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice))
+            let result = converter.kana2lattice_no_change(N_best: N_best, previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice), pathScorer: pathScorer)
             self.updateCurrentSessionState {
                 $0.previousInputData = inputData
             }
@@ -1278,7 +1437,7 @@ public final class KanaKanjiConverter {
         // 文節確定の後の場合
         if let completedData = self.currentSessionState.completedData, previousInputData.inputHasSuffix(inputOf: inputData) {
             debug("\(#function): 文節確定用の関数を呼びます、確定された文節は\(completedData)")
-            let result = converter.kana2lattice_afterComplete(inputData, completedData: completedData, N_best: N_best, previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice), needTypoCorrection: needTypoCorrection)
+            let result = converter.kana2lattice_afterComplete(inputData, completedData: completedData, N_best: N_best, previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice), needTypoCorrection: needTypoCorrection, mergesSameSurface: mergesSameSurface, pathScorer: pathScorer)
             self.updateCurrentSessionState {
                 $0.previousInputData = inputData
                 $0.completedData = nil
@@ -1298,6 +1457,8 @@ public final class KanaKanjiConverter {
             counts: diff,
             previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice),
             needTypoCorrection: needTypoCorrection,
+            mergesSameSurface: mergesSameSurface,
+            pathScorer: pathScorer,
             dicdataStoreState: self.dicdataStoreState
         )
         self.updateCurrentSessionState {
@@ -1308,6 +1469,10 @@ public final class KanaKanjiConverter {
     }
 
     public func getAppropriateActions(_ candidate: Candidate) -> [CompleteAction] {
+        // 対象は短い括弧の組だけ(UTF-8 で 6 バイトまで)
+        guard candidate.text.utf8.count <= 6 else {
+            return []
+        }
         if ["[]", "()", "｛｝", "〈〉", "〔〕", "（）", "「」", "『』", "【】", "{}", "<>", "《》", "\"\"", "\'\'", "””"].contains(candidate.text) {
             return [.moveCursor(-1)]
         }
@@ -1339,10 +1504,33 @@ public final class KanaKanjiConverter {
         self.dicdataStoreState.updateIfRequired(options: options)
         let needTypoCorrection = self.isClassicTypoCorrectionEnabled(options)
 
-        guard let result = self.convertToLattice(inputData, N_best: options.N_best, zenzaiMode: options.zenzaiMode, needTypoCorrection: needTypoCorrection) else {
+        guard let result = self.convertToLattice(inputData, N_best: options.N_best, zenzaiMode: options.zenzaiMode, needTypoCorrection: needTypoCorrection, mergesSameSurface: options.mergesSameSurfacePaths, pathScorer: options.zenzaiMode.enabled ? nil : options.pathScorer) else {
             return ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
         }
         return self.processResult(inputData: inputData, result: result, options: options)
+    }
+
+    /// 読み(ひらがななど，打ったとおりの文字)の全体を変換したときの，いちばん点の高い候補の点と語の並びだけを返す実験的API。
+    ///
+    /// N_best = 1 の `requestCandidates` の `mainResults` のうち，読みの全体にあたる最初の候補の `value` と `data` とまったく同じ値を返す。
+    /// 候補の一覧や文字列を作らないので速い。似た読みをたくさん変換して点を比べるとき(打ち間違いの訂正の候補の絞り込み)に使う。
+    /// `maximumCachedDictionaryWordCount` を設定しておくと，辞書の語を読み直さないのでさらに速い。Zenzai と変換の途中の状態は使わない。
+    /// - Parameters:
+    ///   - reading: 変換する読み
+    ///   - options: 辞書・学習の設定
+    /// - Returns: この方法で求められない読みや設定のときは nil。点が同じ候補が並び，どれが 1 番目になるかが決まらないときは `data` だけが nil。
+    ///   どちらも，呼んだ側が `requestCandidates` で求める
+    /// - Warning: このAPIは experimental であり、予告なく変更または削除される可能性があります。
+    public func experimentalBestWholeConversion(of reading: String, options: ConvertRequestOptions) -> (value: PValue, data: [DicdataElement]?)? {
+        guard options.candidateRescorer == nil, options.candidateDetailRescorer == nil, options.singleWordRescorer == nil, options.pathScorer == nil,
+              !options.mergesSameSurfacePaths, !self.isClassicTypoCorrectionEnabled(options) else {
+            return nil
+        }
+        var composing = ComposingText()
+        composing.insertAtCursorPosition(reading, inputStyle: .direct)
+        self.dicdataStoreState.updateIfRequired(options: options)
+        return self.converter.bestPath(composing, lookupCache: self.bestPathLookupCache, dicdataStoreState: self.dicdataStoreState)
+            .map { ($0.value, $0.data) }
     }
 
     private func isClassicTypoCorrectionEnabled(_ options: ConvertRequestOptions) -> Bool {

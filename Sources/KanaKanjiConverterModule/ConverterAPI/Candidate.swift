@@ -165,6 +165,9 @@ public struct Candidate: Sendable, Equatable {
     /// 学習対象かどうか（ユーザショートカット等は除外する）
     public var isLearningTarget: Bool
 
+    /// 文節のつながりの点(文節の最後の語の mid どうしの値)の合計．文全体の候補を作るときに入る(value はこの値を含む)．ほかの候補では 0
+    public var clauseConnectionValue: PValue = .zero
+
     public init(text: String, value: PValue, composingCount: ComposingCount, lastMid: Int, data: [DicdataElement], actions: [CompleteAction] = [], inputable: Bool = true, isLearningTarget: Bool = true) {
         self.text = text
         self.value = value
@@ -189,7 +192,7 @@ public struct Candidate: Sendable, Equatable {
     /// テンプレートをパースして、変換候補のテキストを生成する。
     public static func parseTemplate(_ text: String) -> String {
         // MARK: Coarse Filtering: タグが入っていなければそもそも調べる必要なし
-        guard text.contains("<") else {
+        guard text.utf8.contains(UInt8(ascii: "<")) else {
             return text
         }
         // MARK: Fine Filtering: 正確にチェックする

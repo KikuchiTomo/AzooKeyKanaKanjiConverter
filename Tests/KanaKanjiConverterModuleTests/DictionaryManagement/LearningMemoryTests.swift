@@ -233,4 +233,28 @@ final class LearningMemoryTests: XCTestCase {
         let dicdata2 = dicdataStore.getDicdataFromLoudstxt3(identifier: "memory", indices: indices2, state: state)
         XCTAssertFalse(dicdata2.contains { $0.word == element.word && $0.ruby == element.ruby })
     }
+
+    func testForgetMemoryKeepsOtherReadings() throws {
+        // 同じ表記で読みの違う語は，忘れる対象にしない
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("LearningManagerPersistence-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dicdataStore = DicdataStore(dictionaryURL: Self.resourceURL)
+        let state = dicdataStore.prepareState()
+        _ = state.learningMemoryManager.updateConfig(self.getConfigForMemoryTest(memoryURL: dir))
+        let forgotten = DicdataElement(word: "人気", ruby: "ニンキ", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -10)
+        let kept = DicdataElement(word: "人気", ruby: "ヒトケ", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -10)
+        state.learningMemoryManager.update(data: [forgotten])
+        state.learningMemoryManager.update(data: [kept])
+        state.learningMemoryManager.save()
+
+        state.forgetMemory(Candidate(text: forgotten.word, value: forgotten.value(), composingCount: .inputCount(3), lastMid: forgotten.mid, data: [forgotten]))
+
+        func learned(_ ruby: String) -> [DicdataElement] {
+            let indices = dicdataStore.perfectMatchingSearch(query: "memory", charIDs: ruby.map { dicdataStore.character2charId($0) }, state: state)
+            return dicdataStore.getDicdataFromLoudstxt3(identifier: "memory", indices: indices, state: state)
+        }
+        XCTAssertFalse(learned("ニンキ").contains { $0.word == "人気" })
+        XCTAssertTrue(learned("ヒトケ").contains { $0.word == "人気" })
+    }
 }
