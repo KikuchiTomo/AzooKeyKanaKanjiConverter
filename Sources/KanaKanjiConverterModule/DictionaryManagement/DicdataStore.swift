@@ -1140,6 +1140,12 @@ public final class DicdataStore {
 
     /// 予測変換で終端になれない品詞id
     static let predictionUsable = (0...1319).map(_getPredictionUsable)
+
+    /// 右の品詞idの語が，予測変換の終わりになれるか(活用の途中の形「食べな」「食べれば」「食べよ」はなれない)。
+    /// 予測変換と同じ判定を，外から辞書の語を予測に使うときのために公開する。範囲外のidはなれない
+    public static func isUsableForPrediction(rightID: Int) -> Bool {
+        predictionUsable.indices.contains(rightID) && predictionUsable[rightID]
+    }
     /// penaltyRatioの初期化時に使うのみ。
     static func _getPredictionUsable(_ rcid: Int) -> Bool {
         // 連用タ接続
