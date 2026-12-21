@@ -34,3 +34,4 @@
 | (このコミット) | 打ち間違いの訂正の探索が，1 つの context を使い終わるまで変換と採点を待たせないようにする．待っている変換や採点があれば，探索の区切りで順番を譲り，済んだら続ける．context は呼び出しのたびに token prefix を照合するので，訂正の結果は変わらない | CPU だけの PC で，訂正を求めているあいだに Space や変換が数百ミリ秒〜数秒待たされる |
 | (このコミット) | 裏で動いている変換と候補の採点の推論を，ほかのスレッドから途中でやめさせる印(`KanaKanjiConverter.inferenceInterruption`)．やめたかは `wasInterrupted` で分かり，呼んだ側が結果と状態を捨てて求め直す．打ち間違いの訂正の探索には効かない | CPU だけの PC で，Space や Enter が裏の推論の終わりを待たないようにする |
 | (このコミット) | 左文脈を Zenzai のプロンプトの先頭として KV に前もって置く(`experimentalPreloadLeftContext`)．llama_decode は渡したトークンを n_ubatch(64)個ずつに区切って評価し，いっぱいの区切りと途中までの区切りでは値の最後の桁が変わるので，あとの変換が置くはずだった区切り(前のプロンプトと共通の先頭の長さから数える)と同じ区切りで，いっぱいになる分だけを置く．変換の結果は変わらない(ZenzContext.preloadPrefix) |
+| (このコミット) | jinen にも左の文脈を前もって KV に置く `ExperimentalJinen.preload(leftContext:)` を足す．置き方は `experimentalPreloadLeftContext` と同じ(n_ubatch いっぱいの数ずつ，あとの変換と同じ区切りで)．変換の結果は変わらない |
