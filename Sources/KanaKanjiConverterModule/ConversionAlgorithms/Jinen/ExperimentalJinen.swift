@@ -129,7 +129,7 @@ public final class ExperimentalJinen {
     ///
     /// 置くのは物理バッチ(n_ubatch)いっぱいの数ずつに区切った分だけで，区切りの位置は「前に置いたものと共通の先頭の長さ」から数える。
     /// あとの変換が置くはずだった区切りと同じ区切りで置くので，KV がビット単位で同じになる(いっぱいの区切りと途中までの区切りでは，値の最後の桁が変わりうる)
-    public func preload(leftContext: String, maximumLeftContextLength: Int = 40) {
+    public func preload(leftContext: String, maximumLeftContextLength: Int = 40, shouldStop: () -> Bool = { false }) {
         let context = String(leftContext.suffix(maximumLeftContextLength))
         guard !context.isEmpty else {
             return
@@ -140,7 +140,17 @@ public final class ExperimentalJinen {
         guard end > start, end <= Int(Self.contextLength) else {
             return
         }
-        _ = self.place(Array(tokens.prefix(end)))
+        // 物理バッチ 1 つ分ずつ置き，区切りの境目で止める(キーが来たら譲る)
+        var position = start
+        while position < end {
+            if position > start, shouldStop() {
+                return
+            }
+            position += Self.ubatchSize
+            guard self.place(Array(tokens.prefix(position))) else {
+                return
+            }
+        }
     }
 
     /// 読み(ひらがな)を貪欲法で変換し始める。プロンプトを作れないときは nil

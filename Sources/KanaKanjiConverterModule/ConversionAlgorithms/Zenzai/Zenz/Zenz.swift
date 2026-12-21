@@ -106,7 +106,8 @@ package final class Zenz {
     /// 左の文脈(プロンプトの先頭)を前もって KV に置く。次の変換は，置いた分を計算し直さずに使う。結果は変わらない
     func preloadLeftContext(
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
-        interruption: InferenceInterruption? = nil
+        interruption: InferenceInterruption? = nil,
+        shouldStop: () -> Bool = { false }
     ) {
         self.turns.withTurn {
             guard let zenzContext else {
@@ -117,7 +118,7 @@ package final class Zenz {
             }
             zenzContext.interruptionSlot.set(interruption)
             defer { zenzContext.interruptionSlot.set(nil) }
-            zenzContext.preloadPrefix(zenzContext.encode(zenzContext.normalizeForModel(prefix), addBOS: true, addEOS: false))
+            zenzContext.preloadPrefix(zenzContext.encode(zenzContext.normalizeForModel(prefix), addBOS: true, addEOS: false), shouldStop: shouldStop)
         }
     }
 

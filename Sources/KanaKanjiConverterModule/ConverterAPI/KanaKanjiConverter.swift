@@ -462,13 +462,13 @@ public final class KanaKanjiConverter {
     /// 左文脈(options の zenzaiMode)を，Zenzai のプロンプトの先頭として KV に前もって置く実験的API。
     ///
     /// 入力を始める前の空き時間に呼ぶと，最初の変換が左文脈を読む時間を待たなくて済む。変換の結果は変わらない
-    /// (あとの変換が置くはずだった区切りと同じ区切りで置く。ZenzContext.preloadPrefix)。Zenzai が使えないとき，左文脈が無いときは何もしない。
+    /// (あとの変換が置くはずだった区切りと同じ区切りで置く。ZenzContext.preloadPrefix)。物理バッチ 1 つ分ずつ置き，区切りの境目で shouldStop が true になるか推論をやめさせる印が立てば，そこまでで止める。Zenzai が使えないとき，左文脈が無いときは何もしない。
     /// - Warning: このAPIは experimental であり、予告なく変更または削除される可能性があります。
-    public func experimentalPreloadLeftContext(options: ConvertRequestOptions) {
+    public func experimentalPreloadLeftContext(options: ConvertRequestOptions, shouldStop: () -> Bool = { false }) {
         guard options.zenzaiMode.enabled, let zenz = self.getModel(modelURL: options.zenzaiMode.weightURL) else {
             return
         }
-        zenz.preloadLeftContext(versionDependentConfig: options.zenzaiMode.versionDependentMode, interruption: self.inferenceInterruption)
+        zenz.preloadLeftContext(versionDependentConfig: options.zenzaiMode.versionDependentMode, interruption: self.inferenceInterruption, shouldStop: shouldStop)
     }
 
     /// 与えた表記が，読み全体を辞書の語でそのまま変換して作れるかを確かめる(読みにそろえる)。

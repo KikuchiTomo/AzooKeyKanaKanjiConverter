@@ -717,7 +717,7 @@ final class ZenzContext {
     /// 区切りの位置は「前のプロンプトと共通の先頭の長さ」から数えるので，ここでも同じ位置から数える。
     /// そうすると，あとの変換(getLogits・scoreCandidateTree)が置くはずだった区切りと同じ区切りで置くことになり，KV がビット単位で同じになる
     /// (置いたあとの続きも，同じ位置から区切られる)。いっぱいにならない端数は置かず，あとの変換に任せる。
-    func preloadPrefix(_ tokens: [llama_token]) {
+    func preloadPrefix(_ tokens: [llama_token], shouldStop: () -> Bool = { false }) {
         let previous = self.prevInputBySeq[evalSeqId] ?? []
         let start = previous.commonPrefix(with: tokens).count
         let end = start + (tokens.count - start) / Self.ubatchSize * Self.ubatchSize
@@ -726,15 +726,25 @@ final class ZenzContext {
         }
         llama_memory_seq_rm(self.memory, evalSeqId, llama_pos(start), -1)
         self.prevInputBySeq[evalSeqId] = Array(tokens.prefix(start))
-        self.batch.n_tokens = 0
-        for i in start ..< end {
-            llama_batch_add(&self.batch, tokens[i], Int32(i), [evalSeqId], logits: false)
+        // 物理バッチ 1 つ分ずつ評価し，区切りの境目で止める(キーが来たら譲る)。1 回の llama_decode に渡しても同じ区切りで評価されるので，値は変わらない
+        var position = start
+        while position < end {
+            if position > start, shouldStop() || self.interruptionSlot.interruptsNow() {
+                break
+            }
+            let next = position + Self.ubatchSize
+            self.batch.n_tokens = 0
+            for i in position ..< next {
+                llama_batch_add(&self.batch, tokens[i], Int32(i), [evalSeqId], logits: false)
+            }
+            guard llama_decode(context, self.batch) == 0 else {
+                debug("llama_decode() failed while preloading the prompt prefix")
+                llama_memory_seq_rm(self.memory, evalSeqId, llama_pos(position), -1)
+                return
+            }
+            position = next
+            self.prevInputBySeq[evalSeqId] = Array(tokens.prefix(position))
         }
-        guard llama_decode(context, self.batch) == 0 else {
-            debug("llama_decode() failed while preloading the prompt prefix")
-            return
-        }
-        self.prevInputBySeq[evalSeqId] = Array(tokens.prefix(end))
     }
 
     /// 候補のトークン列を検証木にまとめ，1 回の `llama_decode` で全候補の log P(候補, 出力の終わり | プロンプト) を求める。
