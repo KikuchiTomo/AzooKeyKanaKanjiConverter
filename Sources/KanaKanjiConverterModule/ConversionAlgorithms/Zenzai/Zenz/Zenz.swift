@@ -103,6 +103,24 @@ package final class Zenz {
         }
     }
 
+    /// 左の文脈(プロンプトの先頭)を前もって KV に置く。次の変換は，置いた分を計算し直さずに使う。結果は変わらない
+    func preloadLeftContext(
+        versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
+        interruption: InferenceInterruption? = nil
+    ) {
+        self.turns.withTurn {
+            guard let zenzContext else {
+                return
+            }
+            guard let prefix = ZenzCandidateEvaluator.leftContextPromptPrefix(versionDependentConfig: versionDependentConfig) else {
+                return
+            }
+            zenzContext.interruptionSlot.set(interruption)
+            defer { zenzContext.interruptionSlot.set(nil) }
+            zenzContext.preloadPrefix(zenzContext.encode(zenzContext.normalizeForModel(prefix), addBOS: true, addEOS: false))
+        }
+    }
+
     /// 読みと文脈のもとで，与えた表記ごとの log P(表記 | 読み, 文脈) を，検証木で 1 回の推論にまとめて求める。
     /// 木に入りきらなかった表記と，推論に失敗したときは nil
     func scoreCandidates(

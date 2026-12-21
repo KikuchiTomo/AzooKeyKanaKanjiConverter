@@ -430,6 +430,16 @@ struct ZenzCandidateEvaluator {
 
     /// 表記ごとの log P(表記, 出力の終わり | 読み, 文脈) を検証木で求める(ZenzContext.scoreCandidateTree)。
     /// プロンプトは候補の検証(evaluate)と同じ形にする。ユーザ辞書の条件は候補ごとに違うので入れない
+    /// 評価のプロンプトのうち，読みより前の部分(条件と左の文脈)。左の文脈が無ければ nil
+    static func leftContextPromptPrefix(versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode) -> String? {
+        let prompt = ZenzPromptBuilder.candidateEvaluationPrompt(input: "", userDictionaryPrompt: "", versionDependentConfig: versionDependentConfig)
+        guard case .v3(let mode) = versionDependentConfig, let left = mode.leftSideContext, !left.isEmpty,
+              let range = prompt.range(of: ZenzPromptBuilder.inputTagText, options: .backwards) else {
+            return nil
+        }
+        return String(prompt[..<range.lowerBound])
+    }
+
     static func scoreCandidates(
         context: ZenzContext,
         input: String,

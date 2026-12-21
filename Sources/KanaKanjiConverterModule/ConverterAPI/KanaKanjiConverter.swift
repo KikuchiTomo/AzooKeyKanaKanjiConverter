@@ -459,6 +459,18 @@ public final class KanaKanjiConverter {
         )
     }
 
+    /// 左文脈(options の zenzaiMode)を，Zenzai のプロンプトの先頭として KV に前もって置く実験的API。
+    ///
+    /// 入力を始める前の空き時間に呼ぶと，最初の変換が左文脈を読む時間を待たなくて済む。変換の結果は変わらない
+    /// (あとの変換が置くはずだった区切りと同じ区切りで置く。ZenzContext.preloadPrefix)。Zenzai が使えないとき，左文脈が無いときは何もしない。
+    /// - Warning: このAPIは experimental であり、予告なく変更または削除される可能性があります。
+    public func experimentalPreloadLeftContext(options: ConvertRequestOptions) {
+        guard options.zenzaiMode.enabled, let zenz = self.getModel(modelURL: options.zenzaiMode.weightURL) else {
+            return
+        }
+        zenz.preloadLeftContext(versionDependentConfig: options.zenzaiMode.versionDependentMode, interruption: self.inferenceInterruption)
+    }
+
     /// 与えた表記が，読み全体を辞書の語でそのまま変換して作れるかを確かめる(読みにそろえる)。
     ///
     /// 表記を先頭の制約にして格子を引き直し，読み全体で同じ表記になる経路があれば，その候補(語ごとの表記・読み・品詞)を返す。

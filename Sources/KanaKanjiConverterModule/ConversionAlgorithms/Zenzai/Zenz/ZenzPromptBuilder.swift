@@ -3,6 +3,7 @@ import SwiftUtils
 
 enum ZenzPromptBuilder {
     private static let inputTag = "\u{EE00}"
+    static var inputTagText: String { inputTag }
     private static let outputTag = "\u{EE01}"
     private static let contextTag = "\u{EE02}"
     private static let rightContextTag = "\u{EE07}"
