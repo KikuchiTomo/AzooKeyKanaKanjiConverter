@@ -32,14 +32,14 @@ extension LOUDS {
         return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
     }
 
-    private static func loadLOUDSBinary(from url: URL) -> [UInt64]? {
-        do {
-            let binaryData = try Data(contentsOf: url, options: [.uncached, .mappedIfSafe]) // 2度読み込むことはないのでキャッシュ不要
-            return binaryData.toArray(of: UInt64.self)
-        } catch {
-            debug(error)
-            return nil
-        }
+    /// 実行中に書き換わらない、本体の辞書のファイルを読む指定。中身をメモリに写さず、ファイルのまま引く。
+    /// LinuxとWindowsのFoundationは`mappedIfSafe`でも中身をすべて読み込むので、必ずファイルのまま引く指定にする。
+    private static var mappedReadingOptions: Data.ReadingOptions {
+        #if os(Linux) || os(Windows)
+        .alwaysMapped
+        #else
+        .mappedIfSafe
+        #endif
     }
 
     /// LOUDSをファイルから読み込む関数
@@ -50,7 +50,7 @@ extension LOUDS {
             dictionaryURL.appendingPathComponent("louds/\(identifier).loudschars2", isDirectory: false),
             dictionaryURL.appendingPathComponent("louds/\(identifier).louds", isDirectory: false)
         )
-        return load(charsURL: charsURL, loudsURL: loudsURL)
+        return load(charsURL: charsURL, loudsURL: loudsURL, options: Self.mappedReadingOptions)
     }
 
     package static func loadMemory(memoryURL: URL) -> LOUDS? {
@@ -58,7 +58,8 @@ extension LOUDS {
             memoryURL.appendingPathComponent("memory.loudschars2", isDirectory: false),
             memoryURL.appendingPathComponent("memory.louds", isDirectory: false)
         )
-        return load(charsURL: charsURL, loudsURL: loudsURL)
+        // 実行中に書き換わるので、ファイルのまま引かずに読み込む
+        return load(charsURL: charsURL, loudsURL: loudsURL, options: [.uncached])
     }
 
     package static func loadUserDictionary(userDictionaryURL: URL) -> LOUDS? {
@@ -66,7 +67,8 @@ extension LOUDS {
             userDictionaryURL.appending(path: "user.loudschars2", directoryHint: .notDirectory),
             userDictionaryURL.appending(path: "user.louds", directoryHint: .notDirectory)
         )
-        return load(charsURL: charsURL, loudsURL: loudsURL)
+        // 実行中に書き換わるので、ファイルのまま引かずに読み込む
+        return load(charsURL: charsURL, loudsURL: loudsURL, options: [.uncached])
     }
 
     package static func loadUserShortcuts(userDictionaryURL: URL) -> LOUDS? {
@@ -74,22 +76,19 @@ extension LOUDS {
             userDictionaryURL.appending(path: "user_shortcuts.loudschars2", directoryHint: .notDirectory),
             userDictionaryURL.appending(path: "user_shortcuts.louds", directoryHint: .notDirectory)
         )
-        return load(charsURL: charsURL, loudsURL: loudsURL)
+        // 実行中に書き換わるので、ファイルのまま引かずに読み込む
+        return load(charsURL: charsURL, loudsURL: loudsURL, options: [.uncached])
     }
 
-    private static func load(charsURL: URL, loudsURL: URL) -> LOUDS? {
-        let nodeIndex2ID: [UInt8]
+    private static func load(charsURL: URL, loudsURL: URL, options: Data.ReadingOptions) -> LOUDS? {
         do {
-            nodeIndex2ID = try Array(Data(contentsOf: charsURL, options: [.uncached]))   // 2度読み込むことはないのでキャッシュ不要
+            let nodeIndex2ID = try Data(contentsOf: charsURL, options: options)
+            let bits = try Data(contentsOf: loudsURL, options: options)
+            return LOUDS(bits: bits, nodeIndex2ID: nodeIndex2ID)
         } catch {
             debug("Error: \(loudsURL)に対するLOUDSファイルが存在しません。このエラーは無視できる可能性があります。 Description: \(error)")
             return nil
         }
-
-        if let bytes = LOUDS.loadLOUDSBinary(from: loudsURL) {
-            return LOUDS(bytes: bytes.map {$0.littleEndian}, nodeIndex2ID: nodeIndex2ID)
-        }
-        return nil
     }
 
     /// Reject the whole ruby group if its fields cannot be matched to the numeric rows.
