@@ -54,6 +54,7 @@ public final class KanaKanjiConverter {
             return false
         }
         dicdataStore.maximumCachedWordCount = self.converter.dicdataStore.maximumCachedWordCount
+        dicdataStore.longProperNounRule = self.converter.dicdataStore.longProperNounRule
         self.converter = .init(dicdataStore: dicdataStore)
         for sessionID in self.sessions.keys {
             self.sessions[sessionID] = .init()

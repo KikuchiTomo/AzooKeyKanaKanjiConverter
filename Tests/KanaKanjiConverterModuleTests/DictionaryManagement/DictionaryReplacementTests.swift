@@ -64,4 +64,15 @@ final class DictionaryReplacementTests: XCTestCase {
         XCTAssertFalse(converter.replaceDictionary(with: DicdataStore(dictionaryURL: second)))
         XCTAssertTrue(self.candidates(converter, "あい").contains("藍"))
     }
+
+    /// 辞書を入れ替えても、値の低い長い固有名詞の条件はそのまま使う
+    func testLongProperNounRuleIsKept() throws {
+        let first = try self.dictionary("first", words: [("アイ", "藍")])
+        let second = try self.dictionary("second", words: [("アイ", "愛")])
+        let converter = KanaKanjiConverter(dictionaryURL: first)
+        let rule = LongProperNounRule(minimumRubyCount: 5, minimumValue: -20)
+        converter.longProperNounRule = rule
+        XCTAssertTrue(converter.replaceDictionary(with: DicdataStore(dictionaryURL: second)))
+        XCTAssertEqual(converter.longProperNounRule, rule)
+    }
 }
