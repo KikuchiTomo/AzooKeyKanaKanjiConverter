@@ -31,7 +31,7 @@ final class BestPathLookupCache {
         self.wordCount += max(lookup.nodes.count, 1)
     }
 
-    private func removeAll() {
+    func removeAll() {
         self.lookups = [:]
         self.wordCount = 0
     }

@@ -115,6 +115,10 @@ public final class DicdataStore {
         .init(characterIDs: self.charsID)
     }
 
+    func hasSameCharacterIDs(as other: DicdataStore) -> Bool {
+        self.charsID == other.charsID
+    }
+
     func character2charId(_ character: Character) -> UInt8 {
         self.charsID[character, default: .max]
     }

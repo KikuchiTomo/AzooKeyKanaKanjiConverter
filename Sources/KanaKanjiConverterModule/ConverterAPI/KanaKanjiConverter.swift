@@ -22,7 +22,7 @@ public final class KanaKanjiConverter {
         case unknownSession(ConversionSessionID)
     }
 
-    private let converter: Kana2Kanji
+    private var converter: Kana2Kanji
     private struct ConversionSessionState {
         var previousInputData: ComposingText?
         var lattice: Lattice = .init()
@@ -43,6 +43,26 @@ public final class KanaKanjiConverter {
         let dicdataStore = DicdataStore(dictionaryURL: dictionaryURL, preloadDictionary: preloadDictionary)
         self.init(dicdataStore: dicdataStore)
     }
+    /// 本体の辞書を入れ替えます。前の辞書で求めた途中の状態とメモ化した結果は、すべてのセッションで捨てます。
+    ///
+    /// セッションの識別子、学習、動的ユーザ辞書、読み込んだモデルはそのまま使い続けます。
+    /// 学習とユーザ辞書のファイルは文字の番号で書いてあるので、番号の一覧が違う辞書には入れ替えません。
+    /// - Returns: 入れ替えたかどうか
+    @discardableResult
+    public func replaceDictionary(with dicdataStore: DicdataStore) -> Bool {
+        guard dicdataStore.hasSameCharacterIDs(as: self.converter.dicdataStore) else {
+            return false
+        }
+        dicdataStore.maximumCachedWordCount = self.converter.dicdataStore.maximumCachedWordCount
+        self.converter = .init(dicdataStore: dicdataStore)
+        for sessionID in self.sessions.keys {
+            self.sessions[sessionID] = .init()
+        }
+        self.bestPathLookupCache.removeAll()
+        self.purgeZenzaiMemoizationCache()
+        return true
+    }
+
     static func withoutDictionary() -> KanaKanjiConverter {
         KanaKanjiConverter(dictionaryURL: URL(fileURLWithPath: "/dev/null"), preloadDictionary: false)
     }
