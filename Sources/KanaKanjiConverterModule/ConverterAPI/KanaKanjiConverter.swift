@@ -535,6 +535,12 @@ public final class KanaKanjiConverter {
         }
     }
 
+    /// 値が低くても変換に使う，長い固有名詞の条件。nil(既定)なら，値の低い語はこれまでどおり使わない。変換を始める前に決める
+    public var longProperNounRule: LongProperNounRule? {
+        get { self.converter.dicdataStore.longProperNounRule }
+        set { self.converter.dicdataStore.longProperNounRule = newValue }
+    }
+
     /// 入力する言語が分かったらこの関数をなるべく早い段階で呼ぶことで、SpellCheckerの初期化が行われ、変換がスムーズになる
     public func setKeyboardLanguage(_ language: KeyboardLanguage) {
         self.dicdataStoreState.updateKeyboardLanguage(language)

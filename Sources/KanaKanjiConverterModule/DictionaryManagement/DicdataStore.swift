@@ -10,6 +10,30 @@ import Algorithms
 public import Foundation
 import SwiftUtils
 
+/// 値が低くても変換に使う，長い固有名詞の条件。
+///
+/// 人名や作品名は語の数が多く，1語ずつの値は低い(氏名の8割が-17未満)。値だけで捨てると，読みが丸ごと一致していても文に出ない。
+/// 読みが長い語の丸ごとの一致は，ふつうの語の並びと重なりにくいので，値が低くても経路の計算に入れ，ほかの経路と点数で比べる
+public struct LongProperNounRule: Sendable, Equatable {
+    /// 読みの長さの下限。前の字とひとまとまりに読む小さい字(ャ・ュ・ョなど)は数えない(「ケンキュウ」は4)
+    public var minimumRubyCount: Int
+    /// 値の下限
+    public var minimumValue: PValue
+
+    public init(minimumRubyCount: Int, minimumValue: PValue) {
+        self.minimumRubyCount = minimumRubyCount
+        self.minimumValue = minimumValue
+    }
+
+    /// 使う語か。読みのままの語(辞書に無い読みを補う語も固有名詞の品詞を持つ)は，使わない
+    @usableFromInline func keeps(_ data: borrowing DicdataElement) -> Bool {
+        data.value() >= self.minimumValue && (CIDData.固有名詞.cid ... CIDData.地名一般.cid).contains(data.lcid)
+            && data.word != data.ruby && data.ruby.count(where: { !Self.smallKana.contains($0) }) >= self.minimumRubyCount
+    }
+
+    @usableFromInline static let smallKana: Set<Character> = ["ァ", "ィ", "ゥ", "ェ", "ォ", "ャ", "ュ", "ョ", "ヮ"]
+}
+
 public final class DicdataStore {
     public init(dictionaryURL: URL, preloadDictionary: Bool = false) {
         self.dictionaryURL = dictionaryURL
@@ -42,6 +66,8 @@ public final class DicdataStore {
     /// この値以下のスコアを持つエントリは積極的に無視する
     ///  - TODO: make this value as an option
     public let threshold: PValue = -17
+    /// 値が`threshold`に届かなくても変換に使う，長い固有名詞の条件。nil(既定)なら使わない
+    public var longProperNounRule: LongProperNounRule?
     private let midCount = 502
     private let cidCount = 1319
 
@@ -151,10 +177,10 @@ public final class DicdataStore {
     /// 計算時に利用。無視すべきデータかどうか。
     @inlinable func shouldBeRemoved(data: borrowing DicdataElement) -> Bool {
         let d = data.value() - self.threshold
-        if d < 0 {
-            return true
+        if d >= 0, Self.getPenalty(data: data) >= -d {
+            return false
         }
-        return Self.getPenalty(data: data) < -d
+        return !(self.longProperNounRule?.keeps(data) ?? false)
     }
 
     func loadLOUDS(query: String, state: DicdataStoreState) -> LOUDS? {
