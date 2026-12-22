@@ -74,6 +74,7 @@ public final class ExperimentalJinen {
     private let vocabularySize: Int
     private let endOfOutput: llama_token
     private static let contextLength: Int32 = 512
+    private static let ubatchSize = 64
     /// プロンプトの残りがこれより多ければ，プロンプトの評価だけで 1 歩にする
     private static let promptTokensPerMixedStep = 4
     /// 見込みから外れたあと，見込みの続きに戻ったときに 1 回に確かめるトークンの数
@@ -97,7 +98,7 @@ public final class ExperimentalJinen {
         var params = llama_context_default_params()
         params.n_ctx = UInt32(Self.contextLength)
         params.n_batch = UInt32(Self.contextLength)
-        params.n_ubatch = 64
+        params.n_ubatch = UInt32(Self.ubatchSize)
         params.n_seq_max = 1
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
         params.n_threads = Int32(ZenzContext.inferenceThreadCount)
@@ -122,6 +123,34 @@ public final class ExperimentalJinen {
         llama_batch_free(self.batch)
         llama_free(self.context)
         llama_model_free(self.model)
+    }
+
+    /// 左の文脈(プロンプトの先頭)を KV に前もって置く。次の変換は，置いた分を計算し直さずに使う。結果は変わらない。
+    ///
+    /// 置くのは物理バッチ(n_ubatch)いっぱいの数ずつに区切った分だけで，区切りの位置は「前に置いたものと共通の先頭の長さ」から数える。
+    /// あとの変換が置くはずだった区切りと同じ区切りで置くので，KV がビット単位で同じになる(いっぱいの区切りと途中までの区切りでは，値の最後の桁が変わりうる)
+    public func preload(leftContext: String, maximumLeftContextLength: Int = 40, shouldStop: () -> Bool = { false }) {
+        let context = String(leftContext.suffix(maximumLeftContextLength))
+        guard !context.isEmpty else {
+            return
+        }
+        let tokens = self.tokenize(("\u{EE02}" + context).precomposedStringWithCompatibilityMapping, addSpecial: true)
+        let start = self.placed.commonPrefix(with: tokens).count
+        let end = start + (tokens.count - start) / Self.ubatchSize * Self.ubatchSize
+        guard end > start, end <= Int(Self.contextLength) else {
+            return
+        }
+        // 物理バッチ 1 つ分ずつ置き，区切りの境目で止める(キーが来たら譲る)
+        var position = start
+        while position < end {
+            if position > start, shouldStop() {
+                return
+            }
+            position += Self.ubatchSize
+            guard self.place(Array(tokens.prefix(position))) else {
+                return
+            }
+        }
     }
 
     /// 読み(ひらがな)を貪欲法で変換し始める。プロンプトを作れないときは nil
