@@ -34,7 +34,7 @@ extension LOUDS {
 
     /// 実行中に書き換わらない、本体の辞書のファイルを読む指定。中身をメモリに写さず、ファイルのまま引く。
     /// LinuxとWindowsのFoundationは`mappedIfSafe`でも中身をすべて読み込むので、必ずファイルのまま引く指定にする。
-    private static var mappedReadingOptions: Data.ReadingOptions {
+    static var mappedReadingOptions: Data.ReadingOptions {
         #if os(Linux) || os(Windows)
         .alwaysMapped
         #else

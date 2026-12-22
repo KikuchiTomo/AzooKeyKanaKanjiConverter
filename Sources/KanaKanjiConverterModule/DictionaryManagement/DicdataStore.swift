@@ -13,6 +13,7 @@ import SwiftUtils
 public final class DicdataStore {
     public init(dictionaryURL: URL, preloadDictionary: Bool = false) {
         self.dictionaryURL = dictionaryURL
+        self.pack = DictionaryPack(directory: dictionaryURL)
         self.setup(preloadDictionary: preloadDictionary)
     }
 
@@ -45,6 +46,8 @@ public final class DicdataStore {
     private let cidCount = 1319
 
     private let dictionaryURL: URL
+    /// 1つのファイルにまとめた辞書。あれば`louds/`・`cb/`・`p/`の代わりに使う
+    private let pack: DictionaryPack?
 
     private let numberFormatter = NumberFormatter()
     /// 初期化時のセットアップ用の関数。プロパティリストを読み込み、連接確率リストを読み込んで行分割し保存しておく。
@@ -53,7 +56,9 @@ public final class DicdataStore {
         numberFormatter.locale = .init(identifier: "ja-JP")
 
         do {
-            let string = try String(contentsOf: self.dictionaryURL.appendingPathComponent("louds/charID.chid", isDirectory: false), encoding: String.Encoding.utf8)
+            let string = try self.pack?.characterList ?? String(
+                contentsOf: self.dictionaryURL.appendingPathComponent("louds/charID.chid", isDirectory: false), encoding: .utf8
+            )
             charsID = [Character: UInt8].init(uniqueKeysWithValues: string.enumerated().map {($0.element, UInt8($0.offset))})
         } catch {
             debug("Error: louds/charID.chidが存在しません。このエラーは深刻ですが、テスト時には無視できる場合があります。Description: \(error)")
@@ -75,6 +80,8 @@ public final class DicdataStore {
 
     /// ファイルI/Oの遅延を減らすために、辞書を事前に読み込む関数。
     private func preloadDictionary() {
+        // まとめたファイルは初めから開いてある
+        guard self.pack == nil else { return }
         guard let fileURLs = try? FileManager.default.contentsOfDirectory(
             at: self.dictionaryURL.appendingPathComponent("louds", isDirectory: true),
             includingPropertiesForKeys: nil
@@ -104,7 +111,8 @@ public final class DicdataStore {
     }
 
     package func prepareState() -> DicdataStoreState {
-        .init(dictionaryURL: self.dictionaryURL)
+        // 文字IDは開いたときのものを渡す。使っているあいだに辞書のファイルが置き換わっても、辞書と学習で食い違わない
+        .init(characterIDs: self.charsID)
     }
 
     func character2charId(_ character: Character) -> UInt8 {
@@ -190,7 +198,7 @@ public final class DicdataStore {
         // 一部のASCII文字は共通のエスケープ関数で処理する
         let identifier = DictionaryBuilder.escapedIdentifier(query)
 
-        if let louds = LOUDS.load(identifier, dictionaryURL: self.dictionaryURL) {
+        if let louds = self.pack.map({ $0.louds(identifier) }) ?? LOUDS.load(identifier, dictionaryURL: self.dictionaryURL) {
             self.loudses[query] = louds
             self.importedLoudses.insert(query)
             return louds
@@ -504,6 +512,13 @@ public final class DicdataStore {
                 $0.metadata = .isLearned
             }
         }
+        if let pack = self.pack {
+            let escaped = DictionaryBuilder.escapedIdentifier(identifier)
+            if pack.contains(escaped), let louds = self.loadLOUDS(query: identifier, state: state) {
+                pack.append(shards.lazy.flatMap(\.value), of: escaped, louds: louds, to: &data)
+            }
+            return data
+        }
         for (key, value) in shards {
             // Default dictionary shards are stored under escaped identifiers with concatenated shard suffix
             let escaped = DictionaryBuilder.escapedIdentifier(identifier)
@@ -687,7 +702,12 @@ public final class DicdataStore {
 
     func getZeroHintPredictionDicdata(lastRcid: Int) -> [DicdataElement] {
         do {
-            let csvString = try String(contentsOf: self.dictionaryURL.appendingPathComponent("p/pc_\(lastRcid).csv", isDirectory: false), encoding: .utf8)
+            let csvString = if let pack = self.pack {
+                // swiftlint:disable:next optional_data_string_conversion
+                String(decoding: pack.followers(lastRcid) ?? Data(), as: UTF8.self)
+            } else {
+                try String(contentsOf: self.dictionaryURL.appendingPathComponent("p/pc_\(lastRcid).csv", isDirectory: false), encoding: .utf8)
+            }
             let csvLines = csvString.split(separator: "\n")
             let csvData = csvLines.map {$0.split(separator: ",", omittingEmptySubsequences: false)}
             return csvData.map {self.parseLoudstxt2FormattedEntry(from: $0)} as [DicdataElement]
@@ -969,8 +989,11 @@ public final class DicdataStore {
     }
 
     private func loadCCLine(_ former: Int) {
-        let url = self.dictionaryURL.appending(path: "cb/\(former).binary", directoryHint: .notDirectory)
-        let values = self.loadCCBinary(url: url)
+        let values = if let pack = self.pack {
+            pack.connection(former)?.toArray(of: (Int32, Float).self) ?? []
+        } else {
+            self.loadCCBinary(url: self.dictionaryURL.appending(path: "cb/\(former).binary", directoryHint: .notDirectory))
+        }
         defer {
             self.ccParsed[former] = true
         }

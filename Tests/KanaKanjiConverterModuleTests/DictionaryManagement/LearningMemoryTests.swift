@@ -258,3 +258,11 @@ final class LearningMemoryTests: XCTestCase {
         XCTAssertTrue(learned("ヒトケ").contains { $0.word == "人気" })
     }
 }
+
+private extension LearningManager {
+    /// `dictionaryURL`の文字の一覧を使う
+    convenience init(dictionaryURL: URL) {
+        let characters = (try? String(contentsOf: dictionaryURL.appendingPathComponent("louds/charID.chid", isDirectory: false), encoding: .utf8)) ?? ""
+        self.init(characterIDs: [Character: UInt8](uniqueKeysWithValues: characters.enumerated().map { ($0.element, UInt8($0.offset)) }))
+    }
+}

@@ -119,6 +119,38 @@ package struct LOUDS: Sendable {
         }
     }
 
+    /// 親のノードの番号。根の親は`0`
+    ///
+    /// `nodeIndex`番目の1の位置`p`の左には、`p - (nodeIndex - 1)`個の0がある。その数が親の番号になる。
+    func parentNodeIndex(of nodeIndex: Int) -> Int {
+        // 左側の1の数が`nodeIndex`より少ない、最後の`Unit`を探す。0は1より多くならないので、位置は`nodeIndex`の2倍を越えない
+        var low = (nodeIndex - 1) >> Self.uExp
+        var high = min((nodeIndex * 2) >> Self.uExp, self.rankLarge.count - 2)
+        while low < high {
+            let middle = (low + high + 1) >> 1
+            if middle << Self.uExp - Int(self.rankLarge[middle]) < nodeIndex {
+                low = middle
+            } else {
+                high = middle - 1
+            }
+        }
+        var remaining = nodeIndex - (low << Self.uExp - Int(self.rankLarge[low]))
+        var unit = self.bits.withUnsafeBytes { Self.loadUnit($0, low) }
+        // 上位から`remaining`番目の1の位置
+        var position = 0
+        var width = Self.unit / 2
+        while width > 0 {
+            let count = (unit >> Unit(Self.unit - width)).nonzeroBitCount
+            if count < remaining {
+                remaining -= count
+                position += width
+                unit <<= Unit(width)
+            }
+            width /= 2
+        }
+        return low << Self.uExp + position - (nodeIndex - 1)
+    }
+
     /// 子のうち、文字IDが`char`のノードの番号を取得する。なければ`nil`
     func searchCharNodeIndex(from parentNodeIndex: Int, char: UInt8) -> Int? {
         let childNodeIndices = self.childNodeIndices(from: parentNodeIndex)

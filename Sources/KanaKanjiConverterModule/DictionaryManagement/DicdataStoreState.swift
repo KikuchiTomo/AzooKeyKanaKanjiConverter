@@ -2,8 +2,8 @@ import Foundation
 import SwiftUtils
 
 package final class DicdataStoreState {
-    init(dictionaryURL: URL) {
-        self.learningMemoryManager = LearningManager(dictionaryURL: dictionaryURL)
+    init(characterIDs: [Character: UInt8]) {
+        self.learningMemoryManager = LearningManager(characterIDs: characterIDs)
     }
 
     var keyboardLanguage: KeyboardLanguage = .ja_JP

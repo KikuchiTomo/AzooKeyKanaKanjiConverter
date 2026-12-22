@@ -638,15 +638,6 @@ public struct LearningConfig: Sendable, Equatable {
 }
 
 final class LearningManager {
-    private static func updateChar2Int8(bundleURL: URL, target: inout [Character: UInt8]) {
-        do {
-            let chidURL = bundleURL.appendingPathComponent("louds/charID.chid", isDirectory: false)
-            let string = try String(contentsOf: chidURL, encoding: .utf8)
-            target = [Character: UInt8].init(uniqueKeysWithValues: string.enumerated().map {($0.element, UInt8($0.offset))})
-        } catch {
-            debug("Error: louds/charID.chidが存在しません。このエラーは深刻ですが、テスト時には無視できる場合があります。Description: \(error)")
-        }
-    }
     var char2UInt8: [Character: UInt8]
 
     static var today: UInt16 {
@@ -675,9 +666,8 @@ final class LearningManager {
         (!self.memoryCollapsed) && config.learningType.needUsingMemory
     }
 
-    init(dictionaryURL: URL) {
-        self.char2UInt8 = [:]
-        Self.updateChar2Int8(bundleURL: dictionaryURL, target: &self.char2UInt8)
+    init(characterIDs: [Character: UInt8]) {
+        self.char2UInt8 = characterIDs
     }
 
     /// - Returns: Whether cache should be reseted or not.
