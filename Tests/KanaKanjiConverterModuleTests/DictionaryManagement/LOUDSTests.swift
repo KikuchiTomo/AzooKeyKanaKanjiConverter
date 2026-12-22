@@ -45,4 +45,23 @@ final class LOUDSTests: XCTestCase {
         XCTAssertTrue(dicdata.contains {$0.word == "視界"})
         XCTAssertTrue(dicdata.contains {$0.word == "死界"})
     }
+
+    /// 本体の辞書は、ファイルのまま引いても、中身を読み込んで引いても、すべてのノードと文字で同じ結果になる
+    func testMappedFileMatchesLoadedBytes() throws {
+        let directory = Self.resourceURL.appendingPathComponent("louds", isDirectory: true)
+        let ids = try [UInt8](Data(contentsOf: directory.appendingPathComponent("シ.loudschars2", isDirectory: false)))
+        let words = try Data(contentsOf: directory.appendingPathComponent("シ.louds", isDirectory: false)).toArray(of: UInt64.self)
+        let loaded = LOUDS(bytes: words.map { UInt64(littleEndian: $0) }, nodeIndex2ID: ids)
+        let mapped = try XCTUnwrap(LOUDS.load("シ", dictionaryURL: Self.resourceURL))
+        for parent in 1 ..< ids.count {
+            let children = loaded.childNodeIndices(from: parent)
+            XCTAssertEqual(mapped.childNodeIndices(from: parent), children)
+            XCTAssertLessThanOrEqual(children.upperBound, ids.count)
+            for char in Set(ids[children] + [0, .max]) {
+                let expected = children.first { ids[$0] == char }
+                XCTAssertEqual(loaded.searchCharNodeIndex(from: parent, char: char), expected)
+                XCTAssertEqual(mapped.searchCharNodeIndex(from: parent, char: char), expected)
+            }
+        }
+    }
 }
