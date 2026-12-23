@@ -1110,11 +1110,15 @@ public final class KanaKanjiConverter {
         // テンプレート候補の `text` は表示用に展開済みなので、ラティスや辞書候補との比較には元の表記を使う。
         let prefixText = prefixCandidate.map { self.prefixText(of: $0) }
         // 比較的大きい配列（〜1000、2000程度の候補が含まれることがある）
-        // 外の点で上位だけを並べ直す変換では，その上位と最初の文節の候補だけを組み立てる
+        // 外の点で上位だけを並べ直す変換と，値の順に上位だけを返す変換では，その上位と最初の文節の候補だけを組み立てる。
+        // すべての経路を候補にすると，候補が残らない経路の分まで，一度に大きなメモリーを使う
         let rescores = (options.candidateRescorer != nil || options.candidateDetailRescorer != nil) && !options.zenzaiMode.enabled
-        let resultPaths: ResultPaths? = rescores && !options.requireJapanesePrediction.isEnabled && prefixText == nil
+        let returnsAllSentences = if case .完全一致 = options.requestQuery { true } else { false }
+        let takesTopByValue = !rescores && !options.zenzaiMode.enabled && options.singleWordRescorer == nil && !returnsAllSentences
+        let resultPaths: ResultPaths? = (rescores || takesTopByValue) && !options.requireJapanesePrediction.isEnabled && prefixText == nil
             ? ResultPaths(result.result.prevs, converter: self.converter) : nil
-        let clauseResult = resultPaths?.firstClauseData() ?? result.result.getCandidateData()
+        let sentencePaths = result.result.prevs
+        let clauseResult = resultPaths?.firstClauseData(keepsRepeats: takesTopByValue) ?? result.result.getCandidateData()
         if clauseResult.isEmpty {
             self.invalidateStablePredictionCandidateCache()
             let candidates = self.candidates(
@@ -1129,7 +1133,7 @@ public final class KanaKanjiConverter {
         // 文章全体を変換した場合の候補上位5件を作る（不要なときはlazyで中間配列を避ける）
         var wholeSentenceUniqueCandidates: [Candidate]
         if let resultPaths {
-            wholeSentenceUniqueCandidates = resultPaths.topCandidates(limit: max(options.candidateRescoreCount, 2))
+            wholeSentenceUniqueCandidates = resultPaths.topCandidates(limit: rescores ? max(options.candidateRescoreCount, 2) : 5)
         } else if options.requireJapanesePrediction.isEnabled {
             let clauseResultCandidates = clauseResult.map { self.converter.processClauseCandidate($0) }
             let candidatePairs = zip(clauseResult, clauseResultCandidates)
@@ -1388,7 +1392,11 @@ public final class KanaKanjiConverter {
                 result.insert(candidate, at: min(result.endIndex, 2))
             } else if let candidate = bestFiveSentenceCandidates.first(where: checkRuby) {
                 result.insert(candidate, at: min(result.endIndex, 2))
-            } else if let candidate = wholeSentenceUniqueCandidates.first(where: checkRuby) {
+            } else if let candidate = (
+                resultPaths != nil && takesTopByValue
+                    ? self.getUniqueCandidate(sentencePaths.lazy.map { self.converter.processClauseCandidate($0.getCandidateData()) })
+                    : wholeSentenceUniqueCandidates
+            ).first(where: checkRuby) {
                 result.insert(candidate, at: min(result.endIndex, 2))
             }
         }

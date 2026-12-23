@@ -63,9 +63,29 @@ final class ResultPathsTests: XCTestCase {
                                          data: Array(item.data[0 ... max(0, first.clause.dataEndIndex)]))
                     })
                 }
-                XCTAssertEqual(firstClauses(result.firstClauseData()), firstClauses(all))
+                for keepsRepeats in [true, false] { XCTAssertEqual(firstClauses(result.firstClauseData(keepsRepeats: keepsRepeats)), firstClauses(all)) }
             }
         }
+    }
+
+    /// 同じ表記に，値が大きく読みの短い候補と，値が小さく読みの長い候補があるとき，どちらが残るかは経路のくり返しで変わる
+    func testRepeatedFirstClausesAreKept() throws {
+        func clause(_ ruby: String, _ value: PValue) -> RegisteredNode {
+            let data = DicdataElement(word: "亜", ruby: ruby, cid: CIDData.一般名詞.cid, mid: 1, value: value)
+            return RegisteredNode(data: data, registered: .BOSNode(), totalValue: value, range: .surface(from: 0, to: ruby.count))
+        }
+        func path(_ first: RegisteredNode, _ ruby: String) -> RegisteredNode {
+            let data = DicdataElement(word: "阿", ruby: ruby, cid: CIDData.一般名詞.cid, mid: 1, value: -1)
+            return RegisteredNode(data: data, registered: first, totalValue: -5, range: .surface(from: 0, to: ruby.count))
+        }
+        let long = clause("アイウ", -3), short = clause("アイ", -2)
+        let nodes = [path(long, "ア"), path(short, "アイ"), path(long, "ア")]
+        let result = try XCTUnwrap(ResultPaths(nodes, converter: converter))
+        func remaining(_ data: [CandidateData]) -> Int? {
+            unique(data.map { Candidate(text: $0.clauses[0].clause.text, value: $0.clauses[0].value, composingCount: .surfaceCount(0), lastMid: 1, data: [$0.data[0]]) }).first?.rubyCount
+        }
+        XCTAssertEqual(remaining(nodes.map { $0.getCandidateData() }), 3)
+        XCTAssertEqual(remaining(result.firstClauseData(keepsRepeats: true)), 3)
     }
 
     /// 文字列の比較では同じになる別の文字(互換漢字，合成用の濁点)を含む経路は，ハッシュで見分けない

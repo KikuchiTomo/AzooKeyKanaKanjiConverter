@@ -120,18 +120,26 @@ struct ResultPaths {
         return chosen.prefix(limit).map { self.converter.processClauseCandidate(self.nodes[$0].getCandidateData()) }
     }
 
-    /// 最初の文節の候補(出てきた順)。同じ経路が同じ値で続くものは1つにする(中身が同じなので，重複を除いたあとの結果は変わらない)
-    func firstClauseData() -> [CandidateData] {
+    /// 最初の文節の候補(出てきた順)。同じ経路が同じ値で続くものは，1回だけ組み立てる。
+    /// - Parameter keepsRepeats: 2回目からも並びに残すか(中身は共有する)。重複を除くときの選び方は，値が大きいか読みが長いほうに替えるので，
+    ///   同じ表記に，値が大きく読みの短い候補と，値が小さく読みの長い候補があると，くり返しの有無でどちらが残るかが変わる。
+    ///   すべての経路を候補にしたときと同じ結果にするなら true
+    func firstClauseData(keepsRepeats: Bool) -> [CandidateData] {
         struct Key: Hashable {
             var path: ObjectIdentifier
             var value: PValue
         }
-        var seen: Set<Key> = []
+        var built: [Key: CandidateData] = [:]
         var result: [CandidateData] = []
         for (node, summary) in zip(self.nodes, self.summaries) {
             let end = summary.firstClauseEnd ?? node
-            if seen.insert(Key(path: ObjectIdentifier(end.path), value: end.totalValue)).inserted {
-                result.append(end.getCandidateData())
+            let key = Key(path: ObjectIdentifier(end.path), value: end.totalValue)
+            if let data = built[key] {
+                if keepsRepeats { result.append(data) }
+            } else {
+                let data = end.getCandidateData()
+                built[key] = data
+                result.append(data)
             }
         }
         return result
