@@ -126,6 +126,27 @@ final class DictionaryPackTests: XCTestCase {
         XCTAssertNil(closed)
     }
 
+    /// 意味のつながりの値は、同じ辞書を使う変換器のあいだで1度だけ読み、まとめていない辞書と同じ値を返す
+    func testMeaningValuesAreReadOnce() throws {
+        _ = try self.writeDictionary()
+        let values = (0 ..< 502 * 502).map { Float($0 % 97) / -4 }
+        let packed = self.directory.appendingPathComponent("packed", isDirectory: true)
+        try FileManager.default.createDirectory(at: packed, withIntermediateDirectories: true)
+        try DictionaryPackBuilder.build(directory: self.directory).write(to: packed.appendingPathComponent(DictionaryPackBuilder.fileName))
+        for directory in [self.directory, packed] {
+            try values.withUnsafeBytes { try Data($0).write(to: directory.appendingPathComponent("mm.binary")) }
+        }
+        let original = DicdataStore(dictionaryURL: self.directory)
+        let first = DicdataStore(dictionaryURL: packed)
+        let second = DicdataStore(dictionaryURL: packed)
+        for (former, latter) in [(0, 0), (0, 501), (3, 7), (499, 498), (501, 501), (500, 1)] {
+            let expected = former == 500 ? 0 : PValue(values[former * 502 + latter])
+            for store in [original, first, second] { XCTAssertEqual(store.getMMValue(former, latter), expected) }
+        }
+        let pack = try XCTUnwrap(DictionaryPack.shared(directory: packed))
+        XCTAssertNotNil(pack.meaningValues { XCTFail("読み直した"); return nil })
+    }
+
     /// 読みは木からたどるので、木の文字と違う読みを書いた辞書はまとめられない。照合で見つけて止める
     /// (モックの辞書には「シャン=ゼリゼ」の「=」が、木では別の文字になっているノードがある)
     func testDictionaryWithReadingOutsideTreeIsRejected() throws {

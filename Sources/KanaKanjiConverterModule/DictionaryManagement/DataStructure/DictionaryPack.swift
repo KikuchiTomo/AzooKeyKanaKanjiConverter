@@ -65,13 +65,14 @@ package final class DictionaryPack: Sendable {
     let characterList: String
     /// 語のあるノードの数
     private let filledCount: Int
-    /// 読み込んだ木と、品詞のつながりの値の行。この辞書を使うすべての`DicdataStore`で使い回す
+    /// 読み込んだ木と、品詞のつながりの値の行と、意味のつながりの値。この辞書を使うすべての`DicdataStore`で使い回す
     private let loaded = Loaded()
 
     private final class Loaded: @unchecked Sendable {
         private let lock = NSLock()
         private var trees: [String: LOUDS] = [:]
         private var connectionLines: [Int: [PValue]] = [:]
+        private var meaningValues: [PValue]?
 
         func tree(_ identifier: String, make: () -> LOUDS?) -> LOUDS? {
             self.lock.withLock {
@@ -88,6 +89,15 @@ package final class DictionaryPack: Sendable {
                 let line = make()
                 self.connectionLines[former] = line
                 return line
+            }
+        }
+
+        func meaningValues(make: () -> [PValue]?) -> [PValue]? {
+            self.lock.withLock {
+                if let values = self.meaningValues { return values }
+                let values = make()
+                self.meaningValues = values
+                return values
             }
         }
     }
@@ -240,6 +250,11 @@ package final class DictionaryPack: Sendable {
         self.loaded.connectionLine(former) {
             self.connection(former).flatMap { DicdataStore.connectionLine($0.toArray(of: (Int32, Float).self), count: count) }
         }
+    }
+
+    /// 辞書のディレクトリにある、意味のつながりの値(`mm.binary`)。初めて使うときに`read`で読む。読めなければ`nil`
+    func meaningValues(read: () -> [PValue]?) -> [PValue]? {
+        self.loaded.meaningValues(make: read)
     }
 
     /// `p/pc_<番号>.csv`の中身

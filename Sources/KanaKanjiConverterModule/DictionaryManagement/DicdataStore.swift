@@ -89,18 +89,21 @@ public final class DicdataStore {
         } catch {
             debug("Error: louds/charID.chidが存在しません。このエラーは深刻ですが、テスト時には無視できる場合があります。Description: \(error)")
         }
-        do {
-            let url = self.dictionaryURL.appendingPathComponent("mm.binary", isDirectory: false)
-            do {
-                let binaryData = try Data(contentsOf: url, options: [.uncached])
-                self.mmValue = binaryData.toArray(of: Float.self).map {PValue($0)}
-            } catch {
-                debug("Error: mm.binaryが存在しません。このエラーは深刻ですが、テスト時には無視できる場合があります。Description: \(error)")
-                self.mmValue = [PValue].init(repeating: .zero, count: self.midCount * self.midCount)
-            }
-        }
+        // 約1MBあるので、同じ辞書を使う変換器のあいだで使い回す
+        self.mmValue = (self.pack.map { $0.meaningValues(read: self.readMeaningValues) } ?? self.readMeaningValues())
+            ?? [PValue].init(repeating: .zero, count: self.midCount * self.midCount)
         if preloadDictionary {
             self.preloadDictionary()
+        }
+    }
+
+    private func readMeaningValues() -> [PValue]? {
+        do {
+            let binaryData = try Data(contentsOf: self.dictionaryURL.appendingPathComponent("mm.binary", isDirectory: false), options: [.uncached])
+            return binaryData.toArray(of: Float.self).map {PValue($0)}
+        } catch {
+            debug("Error: mm.binaryが存在しません。このエラーは深刻ですが、テスト時には無視できる場合があります。Description: \(error)")
+            return nil
         }
     }
 
