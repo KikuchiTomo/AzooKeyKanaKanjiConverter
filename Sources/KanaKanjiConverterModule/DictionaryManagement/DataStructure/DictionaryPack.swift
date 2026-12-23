@@ -65,6 +65,69 @@ package final class DictionaryPack: Sendable {
     let characterList: String
     /// 語のあるノードの数
     private let filledCount: Int
+    /// 読み込んだ木と、品詞のつながりの値の行。この辞書を使うすべての`DicdataStore`で使い回す
+    private let loaded = Loaded()
+
+    private final class Loaded: @unchecked Sendable {
+        private let lock = NSLock()
+        private var trees: [String: LOUDS] = [:]
+        private var connectionLines: [Int: [PValue]] = [:]
+
+        func tree(_ identifier: String, make: () -> LOUDS?) -> LOUDS? {
+            self.lock.withLock {
+                if let tree = self.trees[identifier] { return tree }
+                let tree = make()
+                self.trees[identifier] = tree
+                return tree
+            }
+        }
+
+        func connectionLine(_ former: Int, make: () -> [PValue]?) -> [PValue]? {
+            self.lock.withLock {
+                if let line = self.connectionLines[former] { return line }
+                let line = make()
+                self.connectionLines[former] = line
+                return line
+            }
+        }
+    }
+
+    /// 開いている辞書。使うものが無くなれば閉じるので、弱い参照で持つ
+    private final class Opened: @unchecked Sendable {
+        static let shared = Opened()
+        private struct File: Hashable {
+            var path: String
+            var size: UInt64
+            var modified: Date
+            var number: UInt64?
+        }
+        private struct Reference { weak var pack: DictionaryPack? }
+        private let lock = NSLock()
+        private var references: [File: Reference] = [:]
+
+        func pack(directory: URL) -> DictionaryPack? {
+            let path = directory.appendingPathComponent(DictionaryPack.fileName, isDirectory: false).path
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+                  let size = (attributes[.size] as? NSNumber)?.uint64Value, let modified = attributes[.modificationDate] as? Date else {
+                return DictionaryPack(directory: directory)
+            }
+            // 同じ場所でも、置き換わった後のファイルは別の辞書として開く
+            let file = File(path: path, size: size, modified: modified, number: (attributes[.systemFileNumber] as? NSNumber)?.uint64Value)
+            return self.lock.withLock {
+                if let pack = self.references[file]?.pack { return pack }
+                self.references = self.references.filter { $0.value.pack != nil }
+                let pack = DictionaryPack(directory: directory)
+                if let pack { self.references[file] = Reference(pack: pack) }
+                return pack
+            }
+        }
+    }
+
+    /// 辞書のディレクトリにまとめたファイルがあれば返す。同じファイルは1度だけ開いて使い回す。
+    /// 変換器ごとに開くと、同じページがプロセスのメモリに重ねて数えられ、木を引くためのデータも変換器の数だけできる
+    package static func shared(directory: URL) -> DictionaryPack? {
+        Opened.shared.pack(directory: directory)
+    }
 
     /// 辞書のディレクトリにまとめたファイルがあれば開く。無いか、形が合わなければ`nil`
     package convenience init?(directory: URL) {
@@ -158,7 +221,9 @@ package final class DictionaryPack: Sendable {
         guard let tree = self.trees[identifier] else {
             return nil
         }
-        return LOUDS(bits: self.data[tree.louds], nodeIndex2ID: self.data[tree.characters])
+        return self.loaded.tree(identifier) {
+            LOUDS(bits: self.data[tree.louds], nodeIndex2ID: self.data[tree.characters])
+        }
     }
 
     func contains(_ identifier: String) -> Bool { self.trees[identifier] != nil }
@@ -168,6 +233,13 @@ package final class DictionaryPack: Sendable {
     /// `cb/<番号>.binary`の中身
     func connection(_ former: Int) -> Data? {
         self.numberedFile(former, body: .connections, offsets: .connectionOffsets)
+    }
+
+    /// `former`の行のつながりの値。先頭の組は、載っていない品詞の値。行が無ければ`nil`
+    func connectionLine(_ former: Int, count: Int) -> [PValue]? {
+        self.loaded.connectionLine(former) {
+            self.connection(former).flatMap { DicdataStore.connectionLine($0.toArray(of: (Int32, Float).self), count: count) }
+        }
     }
 
     /// `p/pc_<番号>.csv`の中身

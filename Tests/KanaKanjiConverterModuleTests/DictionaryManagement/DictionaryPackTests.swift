@@ -101,6 +101,31 @@ final class DictionaryPackTests: XCTestCase {
         XCTAssertNotNil(store)
     }
 
+    /// 同じファイルは1度だけ開いて使い回す。使うものが無くなれば閉じ、置き換わったファイルは別の辞書として開く
+    func testSameFileIsOpenedOnce() throws {
+        _ = try self.writeDictionary()
+        let packed = self.directory.appendingPathComponent("packed", isDirectory: true)
+        try FileManager.default.createDirectory(at: packed, withIntermediateDirectories: true)
+        let file = packed.appendingPathComponent(DictionaryPackBuilder.fileName)
+        let data = try DictionaryPackBuilder.build(directory: self.directory)
+        try data.write(to: file)
+        XCTAssertNil(DictionaryPack.shared(directory: self.directory))
+        var first = DictionaryPack.shared(directory: packed)
+        XCTAssertNotNil(first)
+        XCTAssertTrue(first === DictionaryPack.shared(directory: packed))
+        weak var closed = first
+        #if !os(Windows)
+        var other = data
+        other.append(0)
+        try other.write(to: file, options: .atomic)
+        let second = DictionaryPack.shared(directory: packed)
+        XCTAssertNotNil(second)
+        XCTAssertFalse(first === second)
+        #endif
+        first = nil
+        XCTAssertNil(closed)
+    }
+
     /// 読みは木からたどるので、木の文字と違う読みを書いた辞書はまとめられない。照合で見つけて止める
     /// (モックの辞書には「シャン=ゼリゼ」の「=」が、木では別の文字になっているノードがある)
     func testDictionaryWithReadingOutsideTreeIsRejected() throws {

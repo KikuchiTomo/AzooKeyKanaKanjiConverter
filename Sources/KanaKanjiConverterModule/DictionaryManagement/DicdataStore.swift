@@ -37,7 +37,7 @@ public struct LongProperNounRule: Sendable, Equatable {
 public final class DicdataStore {
     public init(dictionaryURL: URL, preloadDictionary: Bool = false) {
         self.dictionaryURL = dictionaryURL
-        self.pack = DictionaryPack(directory: dictionaryURL)
+        self.pack = DictionaryPack.shared(directory: dictionaryURL)
         self.setup(preloadDictionary: preloadDictionary)
     }
 
@@ -1019,24 +1019,27 @@ public final class DicdataStore {
     }
 
     private func loadCCLine(_ former: Int) {
-        let values = if let pack = self.pack {
-            pack.connection(former)?.toArray(of: (Int32, Float).self) ?? []
+        self.ccLines[former] = if let pack = self.pack {
+            pack.connectionLine(former, count: self.cidCount)
         } else {
-            self.loadCCBinary(url: self.dictionaryURL.appending(path: "cb/\(former).binary", directoryHint: .notDirectory))
+            Self.connectionLine(
+                self.loadCCBinary(url: self.dictionaryURL.appending(path: "cb/\(former).binary", directoryHint: .notDirectory)), count: self.cidCount
+            )
         }
-        defer {
-            self.ccParsed[former] = true
+        self.ccParsed[former] = true
+    }
+
+    /// `cb/<番号>.binary`の組の並びを、右の語の品詞の番号で引ける行にする。空なら`nil`
+    static func connectionLine(_ values: [(Int32, Float)], count: Int) -> [PValue]? {
+        guard let (firstKey, firstValue) = values.first else {
+            return nil
         }
-        guard !values.isEmpty else {
-            return
-        }
-        let (firstKey, firstValue) = values[0]
         assert(firstKey == -1)
-        var line = [PValue](repeating: PValue(firstValue), count: self.cidCount)
+        var line = [PValue](repeating: PValue(firstValue), count: count)
         for (k, v) in values.dropFirst() {
             line[Int(k)] = PValue(v)
         }
-        self.ccLines[former] = consume line
+        return line
     }
 
     /// class idから連接確率を得る関数
